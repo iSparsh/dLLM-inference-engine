@@ -148,6 +148,12 @@ def summarize(
     )
     p2 = p2_outcomes(generations)
     opportunities = list(p3_opportunities(generations))
+    if not p2 or not opportunities:
+        raise ValueError(
+            f"The tau = {tau} traces are too short for hit rates: {len(p2)} commit "
+            f"passes followed by another block, {len(opportunities)} passes P3 "
+            "could apply to."
+        )
     applicable_fraction = len(opportunities) / len(all_passes)
 
     rules = {}
@@ -214,6 +220,10 @@ def main() -> None:
     )
     args = parser.parse_args()
 
+    summaries = [
+        summarize(tau, generations, args.doubled_pass_extra_cost)
+        for tau, generations in sorted(load_generations(args.traces).items())
+    ]
     writer = ResultWriter(
         "hit_rates",
         {
@@ -221,8 +231,7 @@ def main() -> None:
             "doubled_pass_extra_cost": args.doubled_pass_extra_cost,
         },
     )
-    for tau, generations in sorted(load_generations(args.traces).items()):
-        summary = summarize(tau, generations, args.doubled_pass_extra_cost)
+    for summary in summaries:
         writer.write(summary)
         print_summary(summary)
     print(f"\n{writer.path}")
