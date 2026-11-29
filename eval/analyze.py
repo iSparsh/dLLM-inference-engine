@@ -19,6 +19,7 @@ import matplotlib.pyplot as plt
 
 Z_FOR_95_PERCENT = 1.959964
 ONE_TOKEN_PER_PASS_TAU = 1.0
+SETTINGS_EVERY_RUN_SHARES = ("gpu", "engine", "max_new_tokens")
 
 AR_COLOR, DLLM_COLOR, COMMIT_RULE_COLOR = "#f47230", "#257de0", "#00b894"
 TEXT_COLOR, GRID_COLOR, LEADER_COLOR = "#191919", "#e3e3e3", "#9c9c9c"
@@ -36,6 +37,8 @@ class Run:
     tau: float | None
     commit_rule: str | None
     gpu: str
+    engine: str
+    max_new_tokens: int
     rows: dict[str, dict]
 
     @property
@@ -87,12 +90,16 @@ def commit_rule_label(meta: dict) -> str | None:
 def load_run(meta_path: Path) -> Run:
     meta = json.loads(meta_path.read_text())
     rows_path = meta_path.with_name(f"{meta['run_id']}.jsonl")
+    if not rows_path.exists():
+        raise ValueError(f"{meta_path} has no rows; delete it or rerun that job.")
     rows = [json.loads(line) for line in rows_path.read_text().splitlines()]
     return Run(
         model=meta["model"],
         tau=meta["tau"],
         commit_rule=commit_rule_label(meta),
         gpu=meta["gpu"],
+        engine=meta["engine"],
+        max_new_tokens=meta["max_new_tokens"],
         rows={row["prompt_id"]: row for row in rows},
     )
 
@@ -100,6 +107,12 @@ def load_run(meta_path: Path) -> Run:
 def load_runs(results_folder: Path) -> list[Run]:
     """One run per setting: AR, then the dLLM by falling tau, then the commit rules."""
     runs = [load_run(path) for path in sorted(results_folder.glob("*.meta.json"))]
+    if not runs:
+        raise ValueError(f"No runs in {results_folder}.")
+    for setting in SETTINGS_EVERY_RUN_SHARES:
+        values = {run.label: getattr(run, setting) for run in runs}
+        if len(set(values.values())) > 1:
+            raise ValueError(f"Every run needs the same {setting}; found {values}.")
     repeated = [
         label
         for label, count in Counter(run.label for run in runs).items()
@@ -109,9 +122,6 @@ def load_runs(results_folder: Path) -> list[Run]:
         raise ValueError(f"More than one run for {repeated}; keep one per setting.")
     if len({frozenset(run.rows) for run in runs}) > 1:
         raise ValueError("The runs cover different problems, so they cannot be paired.")
-    if len({run.gpu for run in runs}) > 1:
-        gpus = {run.label: run.gpu for run in runs}
-        raise ValueError(f"Timings need one GPU model for every run; found {gpus}.")
     return sorted(
         runs,
         key=lambda run: (run.model != "ar", run.commit_rule or "", -(run.tau or 0)),
@@ -153,20 +163,23 @@ def paired_counts(setting: Run, baseline: Run) -> PairedCounts:
 
 
 def comparisons(runs: list[Run]) -> list[tuple[Run, Run]]:
-    """Each dLLM setting against AR and tau = 1.0; each commit rule against its plain tau."""
-    autoregressive = next(run for run in runs if run.model == "ar")
+    """Each dLLM setting against AR and tau = 1.0; each commit rule against its plain tau.
+
+    A comparison is left out until its baseline has been run.
+    """
+    autoregressive = next((run for run in runs if run.model == "ar"), None)
     plain_by_tau = {
         run.tau: run for run in runs if run.model == "dllm" and not run.commit_rule
     }
-    pairs = []
+    wanted = []
     for run in runs:
         if run.commit_rule:
-            pairs.append((run, plain_by_tau[run.tau]))
+            wanted.append((run, plain_by_tau.get(run.tau)))
         elif run.model == "dllm":
-            pairs.append((run, autoregressive))
+            wanted.append((run, autoregressive))
             if run.tau != ONE_TOKEN_PER_PASS_TAU:
-                pairs.append((run, plain_by_tau[ONE_TOKEN_PER_PASS_TAU]))
-    return pairs
+                wanted.append((run, plain_by_tau.get(ONE_TOKEN_PER_PASS_TAU)))
+    return [(run, baseline) for run, baseline in wanted if baseline is not None]
 
 
 def format_p_value(p_value: float) -> str:
@@ -250,14 +263,19 @@ def draw_chart(runs: list[Run], chart_path: Path) -> None:
     )
     plot_points(axes, plain, DLLM_COLOR, "o", "dLLM, by threshold τ")
     plot_points(axes, autoregressive, AR_COLOR, "s", "AR (Qwen2.5-1.5B-Instruct)")
+    rule_taus = {run.tau for run in with_rule}
+    shared_rule_tau = rule_taus.pop() if len(rule_taus) == 1 else None
     if with_rule:
-        rule_series = f"dLLM, τ = {with_rule[0].tau} + commit rule"
-        plot_points(axes, with_rule, COMMIT_RULE_COLOR, "^", rule_series)
+        threshold = f", τ = {shared_rule_tau}" if shared_rule_tau else ""
+        plot_points(
+            axes, with_rule, COMMIT_RULE_COLOR, "^", f"dLLM{threshold} + commit rule"
+        )
     for run in plain + autoregressive:
         label_point(axes, run, run.label, offset=(0, -16), align="center")
     for run in with_rule:
         offset, align = RULE_LABEL_PLACEMENT.get(run.commit_rule, ((0, 10), "center"))
-        label_point(axes, run, run.commit_rule, offset, align)
+        text = run.commit_rule if shared_rule_tau else run.label
+        label_point(axes, run, text, offset, align)
 
     axes.set_xlabel("Mean time per problem (s)")
     axes.set_ylabel("Accuracy on GSM8K-100 (%)")
