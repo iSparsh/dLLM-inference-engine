@@ -111,12 +111,20 @@ def main() -> None:
         "--out", type=Path, default=Path("results/gsm8k"), help="results folder"
     )
     args = parser.parse_args()
+    rule = commit_rule(args)
+    if args.limit is not None and args.limit < 1:
+        parser.error("--limit must be at least 1")
+    if args.model == "ar" and rule is not None:
+        parser.error("--stable-guess and --look-ahead apply to the dLLM only")
+    if args.model == "dllm" and args.max_new_tokens < BLOCK:
+        parser.error(
+            f"--max-new-tokens must be at least {BLOCK}: the dLLM generates whole blocks"
+        )
 
     lines = PROBLEMS.read_text().splitlines()[: args.limit]
     problems = [json.loads(line) for line in lines]
     model, tokenizer = load(args.model)
     if args.model == "dllm":
-        rule = commit_rule(args)
         decoding = {
             "tau": args.tau,
             "block_size": BLOCK,
@@ -135,6 +143,12 @@ def main() -> None:
         def run_decoder(prompt_ids: Tensor) -> Tensor:
             return ar_decode(model, prompt_ids, args.max_new_tokens)
 
+    def prompt_ids_for(problem: dict) -> Tensor:
+        return gsm8k_prompt_ids(tokenizer, problem["question"], model.device)
+
+    # Untimed warm-up, so the first timed problem does not pay start-up costs.
+    generate(model, args.model, run_decoder, prompt_ids_for(problems[0]))
+
     writer = ResultWriter(
         args.out.name,
         {
@@ -145,12 +159,6 @@ def main() -> None:
         },
         root=args.out.parent,
     )
-
-    def prompt_ids_for(problem: dict) -> Tensor:
-        return gsm8k_prompt_ids(tokenizer, problem["question"], model.device)
-
-    # Untimed warm-up, so the first timed problem does not pay start-up costs.
-    generate(model, args.model, run_decoder, prompt_ids_for(problems[0]))
 
     correct_count = 0
     for problem in problems:
@@ -169,7 +177,7 @@ def main() -> None:
                 "gen_tokens": len(generated_ids),
                 "passes": passes,
                 "ms_total": ms_total,
-                "ms_per_pass": ms_total / passes,
+                "ms_per_pass": ms_total / passes if passes else None,
                 "tok_per_s": 1000 * len(generated_ids) / ms_total,
                 "pred": predicted,
                 "gold": problem["answer"],

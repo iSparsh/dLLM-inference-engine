@@ -1,6 +1,8 @@
+import sys
+
 import pytest
 
-from eval.gsm8k import extract_answer, is_correct
+from eval.gsm8k import extract_answer, is_correct, main
 
 
 @pytest.mark.parametrize(
@@ -42,3 +44,20 @@ def test_subtraction_is_not_a_negative_number() -> None:
 )
 def test_is_correct(predicted: str | None, gold: str, expected: bool) -> None:
     assert is_correct(predicted, gold) is expected
+
+
+@pytest.mark.parametrize(
+    "arguments",
+    [
+        ["--limit", "0"],
+        ["--model", "ar", "--stable-guess", "0.8"],
+        ["--model", "dllm", "--max-new-tokens", "16"],
+    ],
+)
+def test_main_rejects_settings_that_cannot_run(
+    monkeypatch: pytest.MonkeyPatch, arguments: list[str]
+) -> None:
+    monkeypatch.setattr(sys, "argv", ["gsm8k.py", *arguments])
+
+    with pytest.raises(SystemExit):
+        main()
