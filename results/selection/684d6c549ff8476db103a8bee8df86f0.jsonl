@@ -1,0 +1,1 @@
+{"op": "silu_mul", "implementation": "ours+graph", "L": 160, "backend": "ours", "M": 64, "q_start": 96, "capacity": 4096, "block_size": 32, "ms": 0.007648000260815024, "bytes": 3440640, "GB_per_s": 449.87446164565654, "run_id": "684d6c549ff8476db103a8bee8df86f0"}

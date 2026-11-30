@@ -1,0 +1,1 @@
+{"op": "select_commit", "implementation": "ours+graph", "L": 128, "backend": "ours", "M": 32, "q_start": 96, "capacity": 4096, "block_size": 32, "ms": 0.018432000651955605, "bytes": 2431260, "GB_per_s": 131.90429220943236, "run_id": "1aa51929daf94926abe9f233bb9aa6ee"}

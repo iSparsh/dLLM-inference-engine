@@ -1,0 +1,1 @@
+{"op": "add_rmsnorm", "implementation": "torch+graph", "L": 160, "backend": "torch", "M": 64, "q_start": 96, "capacity": 4096, "block_size": 32, "ms": 0.02753600012511015, "bytes": 789504, "GB_per_s": 28.671702368277128, "run_id": "1e2da0be43f44fea8b514b85fd30b64c"}
