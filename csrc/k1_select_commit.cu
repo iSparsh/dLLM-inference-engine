@@ -28,21 +28,17 @@ __global__ void partial_kernel(const __nv_bfloat16* l,int64_t stride,const int* 
   for(int j=0;j<16;j++) sum+=isfinite(m)?expf(values[j]-m):0.f;
   sum=reduce(sum,false); if(!t){p[o]=m;p[o+1]=sum;}
 }
-__global__ void merge_candidate_kernel(const __nv_bfloat16* l,int64_t stride,const int* w,float* r,const float* p,int* g){
+__global__ void merge_kernel(const float* p,float* r){
+  int row=blockIdx.x,t=threadIdx.x; p+=row*N*2;
+  float m=-INFINITY; for(int j=t;j<N;j+=32)m=fmaxf(m,p[2*j]);
+  for(int d=16;d;d/=2)m=fmaxf(m,__shfl_xor_sync(0xffffffff,m,d));
+  float s=0; if(isfinite(m)) for(int j=t;j<N;j+=32)s+=p[2*j+1]*expf(p[2*j]-m);
+  for(int d=16;d;d/=2)s+=__shfl_xor_sync(0xffffffff,s,d);
+  if(!t){r[2*row]=m;r[2*row+1]=s;}
+}
+__global__ void candidate_kernel(const __nv_bfloat16* l,int64_t stride,const int* w,const float* r,const float* p,int* g){
   int row=blockIdx.y, chunk=blockIdx.x,t=threadIdx.x,slot=w[0]+row,o=row*N+chunk;
-  __shared__ float merged[2];
-  if(t<32){
-    const float* q=p+row*N*2;
-    float m=-INFINITY;
-    for(int j=t;j<N;j+=32)m=fmaxf(m,q[2*j]);
-    for(int d=16;d;d/=2)m=fmaxf(m,__shfl_xor_sync(0xffffffff,m,d));
-    float sum=0;
-    if(isfinite(m)) for(int j=t;j<N;j+=32)sum+=q[2*j+1]*expf(q[2*j]-m);
-    for(int d=16;d;d/=2)sum+=__shfl_xor_sync(0xffffffff,sum,d);
-    if(!t){merged[0]=m;merged[1]=sum;if(!chunk){r[2*row]=m;r[2*row+1]=sum;}}
-  }
-  __syncthreads();
-  float m=merged[0],s=merged[1];
+  float m=r[2*row],s=r[2*row+1];
   // Skip a chunk only if even its maximum rounds below the global maximum.
   if(slot>=w[1] || slot>=32 || rounded(expf(p[2*o]-m)/s)<rounded(1.f/s)){if(!t)g[o]=V;return;}
   l+=int64_t(max(slot-1,0))*stride; int best=V;
@@ -75,7 +71,8 @@ at::Tensor select_commit(at::Tensor logits, at::Tensor tokens,
   auto stream = c10::cuda::getCurrentCUDAStream();
   auto l = reinterpret_cast<const __nv_bfloat16*>(logits.data_ptr<at::BFloat16>());
   partial_kernel<<<dim3(38,8),256,0,stream>>>(l, logits.stride(0), window.data_ptr<int32_t>(), partial.data_ptr<float>());
-  merge_candidate_kernel<<<dim3(38,8),256,0,stream>>>(l, logits.stride(0), window.data_ptr<int32_t>(), rows.data_ptr<float>(), partial.data_ptr<float>(), guesses.data_ptr<int32_t>());
+  merge_kernel<<<8,32,0,stream>>>(partial.data_ptr<float>(), rows.data_ptr<float>());
+  candidate_kernel<<<dim3(38,8),256,0,stream>>>(l, logits.stride(0), window.data_ptr<int32_t>(), rows.data_ptr<float>(), partial.data_ptr<float>(), guesses.data_ptr<int32_t>());
   commit_kernel<<<1,32,0,stream>>>(rows.data_ptr<float>(), guesses.data_ptr<int32_t>(), tokens.data_ptr<int64_t>(), window.data_ptr<int32_t>(), stats.data_ptr<int32_t>(), __bfloat162float(__float2bfloat16_rn((float)tau)), mask_id);
   C10_CUDA_KERNEL_LAUNCH_CHECK();
   return stats;
