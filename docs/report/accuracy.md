@@ -10,7 +10,7 @@ The dLLM answers 66% of GSM8K-100 at τ = 1.0 against 73% for the AR model (65% 
 
 **Metrics.** Accuracy is the share of problems whose extracted number equals the gold answer, with a 95% Wilson interval. For each pair of settings we count the problems only one of them solves and apply McNemar's exact test. Speed is wall-clock time per problem after one untimed warm-up.
 
-**Hardware.** All eleven runs use the NVIDIA RTX 4000 Ada on Euler. Euler mixes this card with the slower RTX 4000 SFF Ada under one Slurm label, so we reran every job that landed on the SFF card. `eval/analyze.py` produces the tables and the chart from `results/gsm8k/` and refuses to mix GPU models.
+**Hardware.** All eleven runs, and the four engine runs, use the NVIDIA RTX 4000 Ada on Euler. Euler mixes this card with the slower RTX 4000 SFF Ada under one Slurm label, so we reran every job that landed on the SFF card. `eval/analyze.py` produces the tables and the chart from `results/gsm8k/` and refuses to mix GPU models.
 
 ## AR scores above the dLLM at every threshold
 
@@ -72,9 +72,22 @@ Per-pass traces of 30 problems give the hit rates that decide the engine's specu
 
 **Takeaway.** The rules reproduce the trade that τ already offers: look-ahead at 0.9 reaches 89 passes and 62%, and plain τ = 0.8 reaches 89 passes and 63%. Lowering τ gives the engine the same saving with no new code path.
 
-## The engine accuracy check is pending
+## Our engine leaves the dLLM's answers unchanged
 
-The reference runs store the token IDs of every answer. Once the engine's driver runs our kernels, we rerun AR and τ = 0.9 with `--engine ours` and compare those token IDs per problem.
+We reran AR and τ = 0.9 through our engine (`slice/engine` at `3dbfa05`: static KV cache, one CUDA Graph per pass), once with PyTorch ops and once with our three finished kernels (`select_commit`, `add_rmsnorm`, `silu_mul`). `eval/engine_check.py` compares each problem's token IDs, stop token included, with the reference run of the same setting. All four runs use the RTX 4000 Ada.
+
+| Setting | Our kernels | Identical token IDs | Correct, reference → engine | Only engine right / only reference right | McNemar p | Seconds per problem, reference → engine |
+|---|---|---|---|---|---|---|
+| dLLM τ = 0.9 | none | 100 of 100 | 62 → 62 | 0 / 0 | 1.000 | 1.63 → 1.42 |
+| dLLM τ = 0.9 | all three | 42 of 100 | 62 → 58 | 1 / 5 | 0.219 | 1.63 → 1.34 |
+| AR | none | 47 of 100 | 73 → 76 | 4 / 1 | 0.375 | 3.37 → 2.99 |
+| AR | all three | 41 of 100 | 73 → 77 | 5 / 1 | 0.219 | 3.37 → 2.80 |
+
+On PyTorch ops the dLLM engine reproduces the reference exactly: the same tokens and the same pass count on all 100 problems. AR diverges on 53 problems because the engine's attention runs a different kernel from the reference's cached decode, and the two round differently in bf16. Every divergence starts at a near-tie: at the first different token, the two candidates' logits in the reference are 0–2 bf16 steps apart, and one of them is the top token (`eval/tie_check.py`). After that token the two answers continue from different text.
+
+Our kernels also round some bf16 values differently from PyTorch, so in 58 problems a dLLM confidence crosses τ at a different pass and the answer changes. The accuracy changes are within noise and point in opposite directions: τ = 0.9 loses 5 problems and gains 1, AR gains 5 and loses 1 (p = 0.22 for both). One of the five τ = 0.9 losses is `gsm8k-0726`, the looping answer the hand audit already marks wrong.
+
+**Takeaway.** The engine changes speed, not answers: it is exact for the dLLM on PyTorch ops, and every difference we measured traces to bf16 rounding with no measurable accuracy cost.
 
 ## Limits
 

@@ -1,0 +1,30 @@
+{
+  "engine": "ours",
+  "model": "dllm",
+  "max_new_tokens": 512,
+  "tau": 0.9,
+  "block_size": 32,
+  "sub_block": 8,
+  "stable_guess": null,
+  "look_ahead": null,
+  "gpu": "NVIDIA RTX 4000 Ada Generation",
+  "driver": "580.159.04",
+  "clocks": {
+    "sm_mhz": 2340,
+    "mem_mhz": 8551,
+    "power_limit_w": 130.0
+  },
+  "git_sha": "unknown",
+  "host": "euler01.engr.wisc.edu",
+  "torch": "2.14.1+cu130",
+  "ops": {
+    "add_rmsnorm": "ours",
+    "rope_kv_write": "torch",
+    "block_attention": "torch",
+    "silu_mul": "ours",
+    "select_commit": "ours",
+    "example_axpy": "torch"
+  },
+  "run_id": "8f4bbe19f5214c7a9cfafe603061b8b3",
+  "slurm_job_id": "138322"
+}

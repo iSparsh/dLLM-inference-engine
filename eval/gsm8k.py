@@ -4,6 +4,7 @@ Writes one results row per problem (docs/INTERFACES.md §6) plus the generated t
 
 Example: uv run python eval/gsm8k.py --model dllm --tau 0.9 --limit 2
 The P4 commit rules are experimental: --stable-guess 0.5 or --look-ahead 0.98.
+Our engine: --engine ours, optionally with --ours select_commit,silu_mul for our kernels.
 """
 
 import argparse
@@ -17,6 +18,7 @@ import torch
 from torch import Tensor
 from transformers import PreTrainedModel
 
+from dllm import ops
 from dllm.commit_rules import CommitRule, StableGuess, look_ahead
 from dllm.config import BLOCK, SUB_BLOCK
 from dllm.models import load
@@ -28,7 +30,7 @@ PROBLEMS = Path("eval/gsm8k_100.jsonl")
 ANSWER_MARKER = "####"
 NUMBER = re.compile(r"(?<!\d)-?\$?\d[\d,]*(?:\.\d+)?")
 
-Decoder = Callable[[Tensor], Tensor]
+Decoder = Callable[[Tensor], tuple[Tensor, int]]
 
 
 def extract_answer(generated_text: str) -> str | None:
@@ -62,26 +64,69 @@ def commit_rule(args: argparse.Namespace) -> CommitRule | None:
     return None
 
 
-def generate(
-    model: PreTrainedModel, model_name: str, run_decoder: Decoder, prompt_ids: Tensor
-) -> tuple[Tensor, int, float]:
+def reference_decoder(
+    model: PreTrainedModel,
+    model_name: str,
+    max_new_tokens: int,
+    tau: float,
+    rule: CommitRule | None,
+) -> Decoder:
+    """Output ids, prompt included, and passes after prefill counted on the model."""
+
+    def run(prompt_ids: Tensor) -> tuple[Tensor, int]:
+        forward_calls = 0
+
+        def count_forward_call(*_: object) -> None:
+            nonlocal forward_calls
+            forward_calls += 1
+
+        hook = model.register_forward_hook(count_forward_call)
+        try:
+            if model_name == "dllm":
+                output_ids = decode(
+                    model, prompt_ids, max_new_tokens, tau, extra_commits=rule
+                )
+            else:
+                output_ids = ar_decode(model, prompt_ids, max_new_tokens)
+        finally:
+            hook.remove()
+        prefill = prefill_passes(model_name, len(prompt_ids))
+        return output_ids, forward_calls - prefill
+
+    return run
+
+
+def engine_decoder(
+    model: PreTrainedModel,
+    model_name: str,
+    max_new_tokens: int,
+    tau: float,
+    longest_prompt: int,
+) -> Decoder:
+    """Output ids, prompt included, and passes after prefill as the engine counts them."""
+    from dllm.engine import Engine
+
+    longest_sequence = longest_prompt + max_new_tokens + BLOCK
+    engine = Engine(model, model_name, capacity=longest_sequence)
+    engine.prepare(longest_sequence, tau)
+
+    def run(prompt_ids: Tensor) -> tuple[Tensor, int]:
+        if model_name == "dllm":
+            output_ids = engine.generate(prompt_ids, max_new_tokens, tau)
+        else:
+            output_ids = engine.ar_generate(prompt_ids, max_new_tokens)
+        return output_ids, engine.stats.passes
+
+    return run
+
+
+def generate(run_decoder: Decoder, prompt_ids: Tensor) -> tuple[Tensor, int, float]:
     """Generated token ids, passes after prefill, and wall-clock milliseconds."""
-    forward_calls = 0
-
-    def count_forward_call(*_: object) -> None:
-        nonlocal forward_calls
-        forward_calls += 1
-
-    hook = model.register_forward_hook(count_forward_call)
     synchronize()
     start = time.perf_counter()
-    try:
-        output_ids = run_decoder(prompt_ids)
-    finally:
-        hook.remove()
+    output_ids, passes = run_decoder(prompt_ids)
     synchronize()
     ms_total = 1000 * (time.perf_counter() - start)
-    passes = forward_calls - prefill_passes(model_name, len(prompt_ids))
     return output_ids[len(prompt_ids) :], passes, ms_total
 
 
@@ -90,7 +135,13 @@ def main() -> None:
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
     parser.add_argument("--model", choices=["dllm", "ar"], default="dllm")
-    parser.add_argument("--engine", choices=["reference"], default="reference")
+    parser.add_argument("--engine", choices=["reference", "ours"], default="reference")
+    parser.add_argument(
+        "--ours",
+        default="",
+        metavar="OPS",
+        help="with --engine ours: comma-separated ops to run on our CUDA kernels",
+    )
     parser.add_argument("--tau", type=float, default=0.9, help="dLLM threshold")
     parser.add_argument("--max-new-tokens", type=int, default=512)
     parser.add_argument("--limit", type=int, help="run only the first N problems")
@@ -120,10 +171,23 @@ def main() -> None:
         parser.error(
             f"--max-new-tokens must be at least {BLOCK}: the dLLM generates whole blocks"
         )
+    our_kernels = [name for name in args.ours.split(",") if name]
+    if args.engine == "reference" and our_kernels:
+        parser.error("--ours applies to --engine ours only")
+    if args.engine == "ours" and rule is not None:
+        parser.error("--stable-guess and --look-ahead run on the reference engine only")
+    for name in our_kernels:
+        if name not in ops.available():
+            parser.error(f"--ours takes ops from {list(ops.available())}")
+        ops.set_backend(name, "ours")
 
     lines = PROBLEMS.read_text().splitlines()[: args.limit]
     problems = [json.loads(line) for line in lines]
     model, tokenizer = load(args.model)
+    prompts = {
+        problem["id"]: gsm8k_prompt_ids(tokenizer, problem["question"], model.device)
+        for problem in problems
+    }
     if args.model == "dllm":
         decoding = {
             "tau": args.tau,
@@ -132,22 +196,20 @@ def main() -> None:
             "stable_guess": args.stable_guess,
             "look_ahead": args.look_ahead,
         }
-
-        def run_decoder(prompt_ids: Tensor) -> Tensor:
-            return decode(
-                model, prompt_ids, args.max_new_tokens, args.tau, extra_commits=rule
-            )
     else:
         decoding = {"tau": None}
-
-        def run_decoder(prompt_ids: Tensor) -> Tensor:
-            return ar_decode(model, prompt_ids, args.max_new_tokens)
-
-    def prompt_ids_for(problem: dict) -> Tensor:
-        return gsm8k_prompt_ids(tokenizer, problem["question"], model.device)
+    if args.engine == "ours":
+        longest_prompt = max(len(prompt_ids) for prompt_ids in prompts.values())
+        run_decoder = engine_decoder(
+            model, args.model, args.max_new_tokens, args.tau, longest_prompt
+        )
+    else:
+        run_decoder = reference_decoder(
+            model, args.model, args.max_new_tokens, args.tau, rule
+        )
 
     # Untimed warm-up, so the first timed problem does not pay start-up costs.
-    generate(model, args.model, run_decoder, prompt_ids_for(problems[0]))
+    generate(run_decoder, prompts[problems[0]["id"]])
 
     writer = ResultWriter(
         args.out.name,
@@ -162,10 +224,8 @@ def main() -> None:
 
     correct_count = 0
     for problem in problems:
-        prompt_ids = prompt_ids_for(problem)
-        generated_ids, passes, ms_total = generate(
-            model, args.model, run_decoder, prompt_ids
-        )
+        prompt_ids = prompts[problem["id"]]
+        generated_ids, passes, ms_total = generate(run_decoder, prompt_ids)
         text = tokenizer.decode(generated_ids, skip_special_tokens=True)
         predicted = extract_answer(text)
         correct = is_correct(predicted, problem["answer"])
