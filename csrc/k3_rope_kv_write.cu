@@ -74,8 +74,13 @@ void rope_kv_write(at::Tensor q, at::Tensor k, at::Tensor v, at::Tensor k_cache,
   check(v_cache, q.device(), at::kBFloat16, {2, k_cache.size(1), 128},
         "v_cache");
   check(q_start, q.device(), at::kInt, {1}, "q_start");
-  check(cos, q.device(), at::kBFloat16, {k_cache.size(1), 128}, "cos");
-  check(sin, q.device(), at::kBFloat16, {k_cache.size(1), 128}, "sin");
+  // The engine passes the cache sliced to the current length bucket but the
+  // full cos/sin tables, so require at least as many rows as cache slots.
+  // Only rows < q_start + M <= cache slots are read.
+  check(cos, q.device(), at::kBFloat16, {-1, 128}, "cos");
+  check(sin, q.device(), at::kBFloat16, {cos.size(0), 128}, "sin");
+  TORCH_CHECK(cos.size(0) >= k_cache.size(1),
+              "cos/sin need at least as many rows as cache slots");
   if (q.size(0) == 0)
     return;
   c10::cuda::CUDAGuard guard(q.device());
