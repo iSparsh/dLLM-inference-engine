@@ -374,9 +374,11 @@ at::Tensor block_attention(at::Tensor q, at::Tensor k_cache, at::Tensor v_cache,
   check(v_cache, q.device(), at::kBFloat16, {2, k_cache.size(1), 128},
         "v_cache");
   check(q_start, q.device(), at::kInt, {1}, "q_start");
-  TORCH_CHECK(block_size > 0 &&
-                  (q.size(0) == 1 || q.size(0) == 32 || q.size(0) == 64),
-              "unsupported block_size or M");
+  // The contract needs M in {1, 32, 64}; v3 also takes any multiple of 32 so
+  // the engine's prefill (M = 32 * floor(N / 32) prompt rows) can use it.
+  TORCH_CHECK(block_size > 0 && q.size(0) > 0 &&
+                  (q.size(0) == 1 || q.size(0) % 32 == 0),
+              "unsupported block_size or M (need M = 1 or a multiple of 32)");
   c10::cuda::CUDAGuard guard(q.device());
   const int m_rows = static_cast<int>(q.size(0));
   auto out = at::empty({m_rows, kHeads, kDim}, q.options());
