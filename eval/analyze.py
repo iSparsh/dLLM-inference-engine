@@ -1,7 +1,7 @@
-"""Summarize the GSM8K runs: accuracy, paired comparisons and the speed-vs-accuracy chart.
+"""Summarize the GSM8K runs: accuracy, paired comparisons and the speed-vs-accuracy charts.
 
-Reads every run eval/gsm8k.py wrote to one results folder and prints Markdown tables
-(docs/specs/accuracy.md, Problems 3 and 5).
+Reads every run eval/gsm8k.py wrote to one results folder, applies the hand-corrected grades
+in eval/hand_grades.jsonl, and prints Markdown tables (docs/specs/accuracy.md, Problems 3 and 5).
 
 Example: uv run python eval/analyze.py results/gsm8k
 """
@@ -17,17 +17,29 @@ from typing import NamedTuple
 
 import matplotlib.pyplot as plt
 
+from dllm.hand_grades import final_grade, load_hand_grades
+
 Z_FOR_95_PERCENT = 1.959964
 ONE_TOKEN_PER_PASS_TAU = 1.0
 SETTINGS_EVERY_RUN_SHARES = ("gpu", "engine", "max_new_tokens")
 
 AR_COLOR, DLLM_COLOR, COMMIT_RULE_COLOR = "#f47230", "#257de0", "#00b894"
-TEXT_COLOR, GRID_COLOR, LEADER_COLOR = "#191919", "#e3e3e3", "#9c9c9c"
+TEXT_COLOR, MUTED_COLOR, GRID_COLOR = "#191919", "#9c9c9c", "#e3e3e3"
+BELOW_POINT = ((0, -16), "center")
+THRESHOLD_LABEL_PLACEMENT = {
+    0.95: ((8, -14), "center"),
+    0.8: ((-6, 9), "center"),
+    0.7: ((-10, 0), "right"),
+}
+CONTEXT_THRESHOLD_LABEL_PLACEMENT = {
+    0.8: ((-8, 12), "right"),
+    0.7: ((-10, 0), "right"),
+}
 RULE_LABEL_PLACEMENT = {
-    "stable guess > 0.5": ((10, -3), "left"),
-    "stable guess > 0.8": ((10, 30), "left"),
-    "look-ahead > 0.98": ((22, 14), "left"),
-    "look-ahead > 0.9": ((-12, 24), "right"),
+    "stable guess > 0.5": ((10, -4), "left"),
+    "stable guess > 0.8": ((10, 4), "left"),
+    "look-ahead > 0.98": ((10, 4), "left"),
+    "look-ahead > 0.9": ((-14, 2), "right"),
 }
 
 
@@ -87,7 +99,7 @@ def commit_rule_label(meta: dict) -> str | None:
     return None
 
 
-def load_run(meta_path: Path) -> Run:
+def load_run(meta_path: Path, hand_grades: dict[tuple[str, str], bool]) -> Run:
     meta = json.loads(meta_path.read_text())
     rows_path = meta_path.with_name(f"{meta['run_id']}.jsonl")
     if not rows_path.exists():
@@ -100,13 +112,21 @@ def load_run(meta_path: Path) -> Run:
         gpu=meta["gpu"],
         engine=meta["engine"],
         max_new_tokens=meta["max_new_tokens"],
-        rows={row["prompt_id"]: row for row in rows},
+        rows={
+            row["prompt_id"]: {**row, "correct": final_grade(row, hand_grades)}
+            for row in rows
+        },
     )
 
 
 def load_runs(results_folder: Path) -> list[Run]:
-    """One run per setting: AR, then the dLLM by falling tau, then the commit rules."""
-    runs = [load_run(path) for path in sorted(results_folder.glob("*.meta.json"))]
+    """One run per setting, graded by hand where we corrected the automatic grade.
+
+    Sorted as AR, then the dLLM by falling tau, then the commit rules.
+    """
+    hand_grades = load_hand_grades()
+    meta_paths = sorted(results_folder.glob("*.meta.json"))
+    runs = [load_run(path, hand_grades) for path in meta_paths]
     if not runs:
         raise ValueError(f"No runs in {results_folder}.")
     for setting in SETTINGS_EVERY_RUN_SHARES:
@@ -233,8 +253,23 @@ def plot_points(
     )
 
 
+def plot_threshold_line(axes: plt.Axes, runs: list[Run], color: str, name: str) -> None:
+    axes.plot(
+        [run.seconds_per_problem for run in runs],
+        [100 * run.accuracy for run in runs],
+        color=color,
+        linewidth=2,
+        marker="o",
+        markersize=8,
+        markeredgecolor="white",
+        markeredgewidth=1.5,
+        zorder=2,
+        label=name,
+    )
+
+
 def label_point(
-    axes: plt.Axes, run: Run, text: str, offset: tuple[int, int], align: str
+    axes: plt.Axes, run: Run, text: str, offset: tuple[int, int], align: str = "center"
 ) -> None:
     axes.annotate(
         text,
@@ -242,55 +277,65 @@ def label_point(
         xytext=offset,
         textcoords="offset points",
         ha=align,
+        va="center",
         color=TEXT_COLOR,
         fontsize=9,
-        arrowprops={"arrowstyle": "-", "color": LEADER_COLOR, "linewidth": 0.8},
     )
 
 
-def draw_chart(runs: list[Run], chart_path: Path) -> None:
-    autoregressive = [run for run in runs if run.model == "ar"]
-    plain = [run for run in runs if run.model == "dllm" and not run.commit_rule]
-    with_rule = [run for run in runs if run.commit_rule]
+def short_gpu_name(gpu: str) -> str:
+    return gpu.removeprefix("NVIDIA ").removesuffix(" Generation")
 
-    figure, axes = plt.subplots(figsize=(8, 5))
-    axes.plot(
-        [run.seconds_per_problem for run in plain],
-        [100 * run.accuracy for run in plain],
-        color=DLLM_COLOR,
-        linewidth=2,
-        zorder=2,
-    )
-    plot_points(axes, plain, DLLM_COLOR, "o", "dLLM, by threshold τ")
-    plot_points(axes, autoregressive, AR_COLOR, "s", "AR (Qwen2.5-1.5B-Instruct)")
-    rule_taus = {run.tau for run in with_rule}
-    shared_rule_tau = rule_taus.pop() if len(rule_taus) == 1 else None
-    if with_rule:
-        threshold = f", τ = {shared_rule_tau}" if shared_rule_tau else ""
-        plot_points(
-            axes, with_rule, COMMIT_RULE_COLOR, "^", f"dLLM{threshold} + commit rule"
-        )
-    for run in plain + autoregressive:
-        label_point(axes, run, run.label, offset=(0, -16), align="center")
-    for run in with_rule:
-        offset, align = RULE_LABEL_PLACEMENT.get(run.commit_rule, ((0, 10), "center"))
-        text = run.commit_rule if shared_rule_tau else run.label
-        label_point(axes, run, text, offset, align)
 
-    axes.set_xlabel("Mean time per problem (s)")
-    axes.set_ylabel("Accuracy on GSM8K-100 (%)")
-    axes.set_title(
-        f"Speed vs accuracy, reference decoder, {runs[0].gpu}\n"
-        "100 problems per point; 95% intervals are about ±10 points",
-        loc="left",
-        fontsize=10,
-        color=TEXT_COLOR,
-    )
-    axes.margins(x=0.08, y=0.12)
+def style_axes(axes: plt.Axes, title: str, gpu: str) -> None:
+    axes.set_title(title, loc="left", fontsize=11, color=TEXT_COLOR)
+    axes.set_xlabel(f"Time per problem on {short_gpu_name(gpu)} (s)")
+    axes.set_ylabel("Accuracy (%)")
     axes.grid(color=GRID_COLOR, linewidth=0.8)
     axes.set_axisbelow(True)
     axes.spines[["top", "right"]].set_visible(False)
     axes.legend(frameon=False, loc="lower right")
+
+
+def plain_threshold_runs(runs: list[Run]) -> list[Run]:
+    return [run for run in runs if run.model == "dllm" and not run.commit_rule]
+
+
+def draw_threshold_chart(runs: list[Run], chart_path: Path) -> None:
+    """The dLLM at each threshold against AR."""
+    plain = plain_threshold_runs(runs)
+    autoregressive = [run for run in runs if run.model == "ar"]
+    figure, axes = plt.subplots(figsize=(7, 4.5))
+    plot_threshold_line(axes, plain, DLLM_COLOR, "dLLM")
+    plot_points(axes, autoregressive, AR_COLOR, "s", "AR")
+    for run in plain:
+        offset, align = THRESHOLD_LABEL_PLACEMENT.get(run.tau, BELOW_POINT)
+        label_point(axes, run, f"τ = {run.tau}", offset, align)
+    for run in autoregressive:
+        label_point(axes, run, "AR", *BELOW_POINT)
+    axes.margins(x=0.08, y=0.15)
+    style_axes(axes, "Accuracy vs. time per problem", runs[0].gpu)
+    figure.tight_layout()
+    figure.savefig(chart_path, dpi=200)
+
+
+def draw_commit_rule_chart(runs: list[Run], chart_path: Path) -> None:
+    """Each commit rule against the plain-threshold curve."""
+    plain = plain_threshold_runs(runs)
+    with_rule = [run for run in runs if run.commit_rule]
+    figure, axes = plt.subplots(figsize=(7, 5.5))
+    plot_threshold_line(axes, plain, MUTED_COLOR, "dLLM, plain threshold")
+    plot_points(axes, with_rule, COMMIT_RULE_COLOR, "^", "dLLM, τ = 0.9 + commit rule")
+    for run in plain:
+        offset, align = CONTEXT_THRESHOLD_LABEL_PLACEMENT.get(run.tau, BELOW_POINT)
+        label_point(axes, run, f"τ = {run.tau}", offset, align)
+    for run in with_rule:
+        offset, align = RULE_LABEL_PLACEMENT.get(run.commit_rule, ((10, 0), "left"))
+        label_point(axes, run, run.commit_rule, offset, align)
+    rule_times = [run.seconds_per_problem for run in with_rule]
+    axes.set_xlim(min(rule_times) - 0.2, max(rule_times) + 0.4)
+    axes.margins(y=0.15)
+    style_axes(axes, "Commit rules vs. lowering τ", runs[0].gpu)
     figure.tight_layout()
     figure.savefig(chart_path, dpi=200)
 
@@ -301,15 +346,18 @@ def main() -> None:
     )
     parser.add_argument("results", type=Path, help="folder written by eval/gsm8k.py")
     parser.add_argument(
-        "--chart", type=Path, default=Path("docs/report/speed-vs-accuracy.png")
+        "--charts", type=Path, default=Path("docs/report"), help="folder for the charts"
     )
     args = parser.parse_args()
 
     runs = load_runs(args.results)
     print_settings_table(runs)
     print_paired_table(runs)
-    draw_chart(runs, args.chart)
-    print(f"\n{args.chart}")
+    threshold_chart = args.charts / "speed-vs-accuracy.png"
+    commit_rule_chart = args.charts / "commit-rules.png"
+    draw_threshold_chart(runs, threshold_chart)
+    draw_commit_rule_chart(runs, commit_rule_chart)
+    print(f"\n{threshold_chart}\n{commit_rule_chart}")
 
 
 if __name__ == "__main__":

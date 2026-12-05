@@ -50,7 +50,7 @@ def write_meta(folder: Path, run_id: str, **settings: object) -> None:
 
 def write_run(folder: Path, run_id: str, **settings: object) -> None:
     write_meta(folder, run_id, **settings)
-    row = {"prompt_id": "gsm8k-0001", "correct": True}
+    row = {"prompt_id": "gsm8k-0001", "correct": True, "text": "#### 4"}
     (folder / f"{run_id}.jsonl").write_text(json.dumps(row) + "\n")
 
 

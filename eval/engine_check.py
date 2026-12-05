@@ -1,7 +1,8 @@
 """Check our engine's GSM8K answers against the reference decoder's (docs/specs/accuracy.md, Problem 6).
 
 Pairs each run in the engine folder with the reference run of the same model and tau, and
-compares every problem's generated token ids, stop token included.
+compares every problem's generated token ids, stop token included. Grades include the hand
+corrections in eval/hand_grades.jsonl.
 
 Example: uv run python eval/engine_check.py results/gsm8k_engine results/gsm8k
 """
@@ -11,6 +12,8 @@ import json
 from pathlib import Path
 from statistics import mean
 from typing import NamedTuple
+
+from dllm.hand_grades import final_grade, load_hand_grades
 
 
 class Run(NamedTuple):
@@ -43,12 +46,17 @@ class Difference(NamedTuple):
 
 
 def load_runs(results_folder: Path) -> list[Run]:
+    hand_grades = load_hand_grades()
     runs = []
     for meta_path in sorted(results_folder.glob("*.meta.json")):
         meta = json.loads(meta_path.read_text())
         rows_path = meta_path.with_name(f"{meta['run_id']}.jsonl")
         rows = [json.loads(line) for line in rows_path.read_text().splitlines()]
-        runs.append(Run(meta, {row["prompt_id"]: row for row in rows}))
+        graded = {
+            row["prompt_id"]: {**row, "correct": final_grade(row, hand_grades)}
+            for row in rows
+        }
+        runs.append(Run(meta, graded))
     return runs
 
 
