@@ -1,9 +1,10 @@
 // docs/INTERFACES.md: Return absolute block-causal grouped-query attention
 // (§3.3).
 //
-// Two versions live here so the report can compare them step by step.
-// DLLM_K2_VERSION=1 selects v1; the default is the latest. DLLM_K2_ROWS
-// overrides v2's query-row tile (1, 2, 4, 8 or 16) for tuning sweeps.
+// Three versions live here so the report can compare them step by step.
+// DLLM_K2_VERSION=1 or 2 selects an older one; the default is v3. DLLM_K2_ROWS
+// overrides the query-row tile (1, 2, 4, 8 or 16) and DLLM_K2_CHUNK v3's key
+// chunk (a multiple of 32) for tuning sweeps.
 //
 // v1: one thread block per (query row, query head). Simple and obviously
 // correct, but each KV head is read once per query head (6x) and each thread
@@ -16,7 +17,14 @@
 // then the warp accumulates p·V with lane j owning output dims 4j..4j+3.
 // Tiles past the last visible key are never loaded.
 //
-// Both: fp32 online softmax (running max m and sum l), visible prefix
+// v3: split-K (flash-decoding). v2 has only 2-32 thread blocks, each streaming
+// the whole prefix. v3 also splits the keys into chunks: grid (KV head, row
+// tile, chunk), each block writes an unnormalized fp32 partial with its m and
+// l, and k2_combine rescales them by exp(m_c - m) and normalizes. The grid is
+// sized from the cache capacity, never from q_start, so it is graph-safe;
+// chunks past the last visible key exit at once.
+//
+// All: fp32 online softmax (running max m and sum l), visible prefix
 // [0, end) computed from device-resident q_start (graph-safe), output rounded
 // to bf16 once.
 #include "checks.h"
@@ -111,6 +119,12 @@ constexpr int kKStride = kDim + 2;  // padded K row: 65 words, so lane j's reads
                                     // of row j hit distinct banks
 constexpr int kWords = kDim / 2;    // bf16x2 words per row
 constexpr int kMaxRows = 16;
+// v3 defaults from a sweep of chunk {64,128,256,512} x rows {2,4,8,16} on the
+// RTX 3070 Ti Laptop (best geometric mean over L for M = 32 and 64). Small
+// chunks win: the partial kernel is compute/shared-memory bound, so more
+// blocks beat a cheaper combine. Override with DLLM_K2_CHUNK / DLLM_K2_ROWS.
+constexpr int kV3Rows = 8;
+constexpr int kV3Chunk = 64;
 
 // Copy keys [j0, j0+kTile) of one KV head into shared memory. Rows at or past
 // `end` are zero-filled and never read from global memory: those cache slots
@@ -144,7 +158,12 @@ __device__ __forceinline__ void load_tile(const __nv_bfloat16 *__restrict__ src,
   }
 }
 
-template <int NQ, bool Vec>
+// Split = false is v2: one block covers all keys and writes bf16 output.
+// Split = true is v3's first kernel: block z covers keys [z*chunk,
+// (z+1)*chunk) and writes unnormalized fp32 partials plus m and l for
+// k2_combine. The grid is sized for the full cache capacity (fixed at graph
+// capture); chunks past the last visible key return at once.
+template <int NQ, bool Vec, bool Split>
 __global__ void __launch_bounds__(kV2Threads)
     block_attention_v2(const __nv_bfloat16 *__restrict__ q, int64_t q_s0,
                        int64_t q_s1, const __nv_bfloat16 *__restrict__ k,
@@ -152,7 +171,9 @@ __global__ void __launch_bounds__(kV2Threads)
                        const __nv_bfloat16 *__restrict__ v, int64_t v_s0,
                        int64_t v_s1, const int *__restrict__ q_start, int m_rows,
                        int rows, int block_size, float scale,
-                       __nv_bfloat16 *__restrict__ out) {
+                       __nv_bfloat16 *__restrict__ out, int chunk,
+                       float *__restrict__ o_part, float *__restrict__ m_part,
+                       float *__restrict__ l_part) {
   const int kvh = blockIdx.x, row0 = blockIdx.y * rows;
   const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
   const int start = *q_start;
@@ -160,6 +181,10 @@ __global__ void __launch_bounds__(kV2Threads)
   // Rows are in increasing position order, so the last row sees the most.
   const int tile_end =
       visible_end(start, m_rows, start + row0 + rows - 1, block_size);
+  const int kbeg = Split ? blockIdx.z * chunk : 0;
+  if (kbeg >= tile_end) // whole block uniform, before any __syncthreads
+    return;
+  const int kend = Split ? min(kbeg + chunk, tile_end) : tile_end;
 
   __shared__ __nv_bfloat16 qs[kMaxRows * kGroup * kDim];
   __shared__ __nv_bfloat16 ks[kTile * kKStride];
@@ -189,10 +214,10 @@ __global__ void __launch_bounds__(kV2Threads)
   }
 
   const __nv_bfloat16 *kh = k + kvh * k_s0, *vh = v + kvh * v_s0;
-  for (int j0 = 0; j0 < tile_end; j0 += kTile) {
+  for (int j0 = kbeg; j0 < kend; j0 += kTile) {
     __syncthreads(); // previous tile fully consumed (and qs staged)
-    load_tile<Vec>(kh, k_s1, j0, tile_end, ks, kKStride);
-    load_tile<Vec>(vh, v_s1, j0, tile_end, vs, kDim);
+    load_tile<Vec>(kh, k_s1, j0, kend, ks, kKStride);
+    load_tile<Vec>(vh, v_s1, j0, kend, vs, kDim);
     __syncthreads();
 
     // Scores: lane j scores key j0+j against each of the warp's vectors.
@@ -224,9 +249,11 @@ __global__ void __launch_bounds__(kV2Threads)
       }
     }
 
-    // Online softmax update per vector. A vector with no visible key in this
-    // tile gets p = 0 and corr = 1 (m is already finite from tile 0, which
-    // always holds key 0).
+    // Online softmax update per vector. Visible keys form a prefix, so a
+    // vector that sees any key of this block's range sees its first tile and
+    // m is finite from then on; a vector with no visible key in this tile then
+    // gets p = 0 and corr = 1. A vector that sees nothing in the whole range
+    // (or an unused slot) keeps m = -inf, l = 0, acc = 0.
     float p[NQ];
 #pragma unroll
     for (int i = 0; i < NQ; ++i) {
@@ -235,7 +262,7 @@ __global__ void __launch_bounds__(kV2Threads)
       for (int o = 16; o > 0; o >>= 1)
         tmax = fmaxf(tmax, __shfl_xor_sync(0xffffffff, tmax, o));
       const float m_new = fmaxf(m[i], tmax);
-      if (m_new == -INFINITY) { // unused slot (vec >= n_vec)
+      if (m_new == -INFINITY) { // nothing visible yet: skip, avoid inf - inf
         p[i] = 0.f;
         continue;
       }
@@ -249,7 +276,7 @@ __global__ void __launch_bounds__(kV2Threads)
     }
 
     // p·V: lane owns dims 4*lane..4*lane+3; V words are reused across vectors.
-    const int n = min(kTile, tile_end - j0);
+    const int n = min(kTile, kend - j0);
     for (int jj = 0; jj < n; ++jj) {
       const auto *vrow =
           reinterpret_cast<const __nv_bfloat162 *>(vs + jj * kDim) + lane * 2;
@@ -274,11 +301,60 @@ __global__ void __launch_bounds__(kV2Threads)
     for (int o = 16; o > 0; o >>= 1)
       li += __shfl_xor_sync(0xffffffff, li, o);
     const int row = row0 + vec[i] / kGroup, h = kvh * kGroup + vec[i] % kGroup;
-    auto *o = reinterpret_cast<__nv_bfloat162 *>(out + (row * kHeads + h) * kDim) +
-              lane * 2;
-    o[0] = __floats2bfloat162_rn(acc[i][0] / li, acc[i][1] / li);
-    o[1] = __floats2bfloat162_rn(acc[i][2] / li, acc[i][3] / li);
+    const int rh = row * kHeads + h;
+    if constexpr (Split) {
+      const int64_t slot = static_cast<int64_t>(blockIdx.z) * m_rows * kHeads + rh;
+      reinterpret_cast<float4 *>(o_part + slot * kDim)[lane] =
+          make_float4(acc[i][0], acc[i][1], acc[i][2], acc[i][3]);
+      if (lane == 0) {
+        m_part[slot] = m[i];
+        l_part[slot] = li;
+      }
+    } else {
+      auto *o = reinterpret_cast<__nv_bfloat162 *>(out + rh * kDim) + lane * 2;
+      o[0] = __floats2bfloat162_rn(acc[i][0] / li, acc[i][1] / li);
+      o[1] = __floats2bfloat162_rn(acc[i][2] / li, acc[i][3] / li);
+    }
   }
+}
+
+// ---------------------------------------------------------------- v3 ------
+// Combine the split-K partials of one (row, head): rescale each chunk by
+// exp(m_c - m) to the common max m, then divide the summed accumulator by the
+// summed l. One warp per (row, head), lane owns dims 4*lane..4*lane+3. Only
+// chunks the row can see are read; each of those holds key c*chunk, so its m
+// is finite, but a -inf guard keeps fully masked chunks at weight 0.
+__global__ void __launch_bounds__(128)
+    k2_combine(const float *__restrict__ o_part, const float *__restrict__ m_part,
+               const float *__restrict__ l_part, const int *__restrict__ q_start,
+               int m_rows, int block_size, int chunk,
+               __nv_bfloat16 *__restrict__ out) {
+  const int rh = blockIdx.x * 4 + threadIdx.x / 32, lane = threadIdx.x % 32;
+  if (rh >= m_rows * kHeads)
+    return;
+  const int start = *q_start, row = rh / kHeads;
+  const int n_chunks =
+      (visible_end(start, m_rows, start + row, block_size) + chunk - 1) / chunk;
+  const int64_t stride = static_cast<int64_t>(m_rows) * kHeads;
+  float m = -INFINITY;
+  for (int c = 0; c < n_chunks; ++c)
+    m = fmaxf(m, m_part[c * stride + rh]);
+  float4 acc = make_float4(0.f, 0.f, 0.f, 0.f);
+  float l = 0.f;
+  for (int c = 0; c < n_chunks; ++c) {
+    const float mc = m_part[c * stride + rh];
+    const float w = mc == -INFINITY ? 0.f : expf(mc - m);
+    const float4 o = reinterpret_cast<const float4 *>(
+        o_part + (c * stride + rh) * kDim)[lane];
+    acc.x = fmaf(w, o.x, acc.x);
+    acc.y = fmaf(w, o.y, acc.y);
+    acc.z = fmaf(w, o.z, acc.z);
+    acc.w = fmaf(w, o.w, acc.w);
+    l = fmaf(w, l_part[c * stride + rh], l);
+  }
+  auto *dst = reinterpret_cast<__nv_bfloat162 *>(out + rh * kDim) + lane * 2;
+  dst[0] = __floats2bfloat162_rn(acc.x / l, acc.y / l);
+  dst[1] = __floats2bfloat162_rn(acc.z / l, acc.w / l);
 }
 
 int env_int(const char *name, int fallback) {
@@ -311,7 +387,8 @@ at::Tensor block_attention(at::Tensor q, at::Tensor k_cache, at::Tensor v_cache,
   const float scale = 1.f / sqrtf(static_cast<float>(kDim));
   auto stream = c10::cuda::getCurrentCUDAStream();
 
-  if (env_int("DLLM_K2_VERSION", 2) == 1) {
+  const int version = env_int("DLLM_K2_VERSION", 3);
+  if (version == 1) {
     block_attention_v1<<<dim3(kHeads, m_rows), kV1Threads, 0, stream>>>(
         bf(q), q.stride(0), q.stride(1), bf(k_cache), k_cache.stride(0),
         k_cache.stride(1), bf(v_cache), v_cache.stride(0), v_cache.stride(1),
@@ -320,23 +397,56 @@ at::Tensor block_attention(at::Tensor q, at::Tensor k_cache, at::Tensor v_cache,
     C10_CUDA_KERNEL_LAUNCH_CHECK();
     return out;
   }
+  const bool split = version >= 3;
 
-  // Default: about 32 thread blocks (M=32 -> 2 rows, M=64 -> 4). Each block
-  // streams the whole visible prefix serially, so fewer, fatter blocks lose;
-  // swept on the RTX 3070 Ti Laptop with rows in {1, 2, 4, 8, 16}.
-  const int rows =
-      m_rows == 1 ? 1 : env_int("DLLM_K2_ROWS", m_rows / 16);
-  TORCH_CHECK(rows == 1 || rows == 2 || rows == 4 || rows == 8 || rows == 16,
+  // v2 default: about 32 thread blocks (M=32 -> 2 rows, M=64 -> 4). Each
+  // block streams the whole visible prefix serially, so fewer, fatter blocks
+  // lose; swept on the RTX 3070 Ti Laptop with rows in {1, 2, 4, 8, 16}.
+  // v3 gets its parallelism from key chunks instead, so it can afford larger
+  // row tiles that share each K/V load across more query vectors.
+  const int rows = m_rows == 1 ? 1
+                               : env_int("DLLM_K2_ROWS",
+                                         split ? kV3Rows : m_rows / 16);
+  TORCH_CHECK((rows == 1 || rows == 2 || rows == 4 || rows == 8 ||
+               rows == 16) && m_rows % rows == 0,
               "DLLM_K2_ROWS must be 1, 2, 4, 8 or 16");
+  const int chunk = env_int("DLLM_K2_CHUNK", kV3Chunk);
+  TORCH_CHECK(chunk > 0 && chunk % kTile == 0,
+              "DLLM_K2_CHUNK must be a positive multiple of 32");
+  // The grid depends only on the cache capacity, never on q_start, so a
+  // captured CUDA Graph stays valid for every context length.
+  const int n_chunks =
+      split ? static_cast<int>((k_cache.size(1) + chunk - 1) / chunk) : 1;
+  at::Tensor o_part, m_part, l_part;
+  if (split) {
+    auto f32 = q.options().dtype(at::kFloat);
+    o_part = at::empty({n_chunks, m_rows, kHeads, kDim}, f32);
+    m_part = at::empty({n_chunks, m_rows, kHeads}, f32);
+    l_part = at::empty({n_chunks, m_rows, kHeads}, f32);
+  }
+  auto fp = [](const at::Tensor &x) {
+    return x.defined() ? x.data_ptr<float>() : nullptr;
+  };
   const bool vec = aligned16(k_cache) && aligned16(v_cache);
-  const dim3 grid(2, m_rows / rows);
-#define K2_LAUNCH(NQ, VEC)                                                     \
-  block_attention_v2<NQ, VEC><<<grid, kV2Threads, 0, stream>>>(                \
+  const dim3 grid(2, m_rows / rows, n_chunks);
+#define K2_LAUNCH(NQ, VEC, SPLIT)                                              \
+  block_attention_v2<NQ, VEC, SPLIT><<<grid, kV2Threads, 0, stream>>>(         \
       bf(q), q.stride(0), q.stride(1), bf(k_cache), k_cache.stride(0),         \
       k_cache.stride(1), bf(v_cache), v_cache.stride(0), v_cache.stride(1),    \
       q_start.data_ptr<int>(), m_rows, rows, static_cast<int>(block_size),     \
-      scale, o)
-#define K2_DISPATCH(NQ) vec ? K2_LAUNCH(NQ, true) : K2_LAUNCH(NQ, false)
+      scale, o, chunk, fp(o_part), fp(m_part), fp(l_part))
+#define K2_DISPATCH(NQ)                                                        \
+  if (split) {                                                                 \
+    if (vec)                                                                   \
+      K2_LAUNCH(NQ, true, true);                                               \
+    else                                                                       \
+      K2_LAUNCH(NQ, false, true);                                              \
+  } else {                                                                     \
+    if (vec)                                                                   \
+      K2_LAUNCH(NQ, true, false);                                              \
+    else                                                                       \
+      K2_LAUNCH(NQ, false, false);                                             \
+  }
   // NQ = ceil(6 * rows / 8 warps) query vectors per warp.
   switch (rows) {
   case 1: K2_DISPATCH(1); break;
@@ -348,6 +458,12 @@ at::Tensor block_attention(at::Tensor q, at::Tensor k_cache, at::Tensor v_cache,
 #undef K2_DISPATCH
 #undef K2_LAUNCH
   C10_CUDA_KERNEL_LAUNCH_CHECK();
+  if (split) {
+    k2_combine<<<(m_rows * kHeads + 3) / 4, 128, 0, stream>>>(
+        fp(o_part), fp(m_part), fp(l_part), q_start.data_ptr<int>(), m_rows,
+        static_cast<int>(block_size), chunk, o);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+  }
   return out;
 }
 } // namespace
