@@ -1,0 +1,1 @@
+{"op": "block_attention", "implementation": "ours+graph", "L": 128, "backend": "ours", "M": 32, "q_start": 96, "capacity": 4096, "block_size": 32, "ms": 0.028672000393271446, "bytes": 327684, "GB_per_s": 11.428710780741294, "run_id": "2aefcced48ec47068e1174e0420d3bc3"}

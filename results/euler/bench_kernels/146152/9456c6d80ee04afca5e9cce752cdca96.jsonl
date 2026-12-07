@@ -1,0 +1,1 @@
+{"op": "rope_kv_write", "implementation": "torch+graph", "L": 97, "backend": "torch", "M": 1, "q_start": 96, "capacity": 4096, "block_size": 1, "ms": 0.024512000381946564, "bytes": 8708, "GB_per_s": 0.3552545636550155, "run_id": "9456c6d80ee04afca5e9cce752cdca96"}
