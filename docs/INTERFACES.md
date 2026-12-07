@@ -113,7 +113,7 @@ Tolerance: 1 bf16 ulp in ≥ 99.9% of elements.
 select_commit(logits: bf16[32, V], tokens: int64[32] (in place), window: int32[2] (device),
               tau: float, mask_id: int) -> stats: int32[3] (device)
 ```
-One denoise step of the reference decoder, entirely on the GPU. `logits` are the raw LM-head outputs for the 32 block positions; `window = [start, end)` is the active 8-slot group.
+One denoise step of the reference decoder, entirely on the GPU. `logits` are the raw LM-head outputs for the 32 block positions; `window = [start, end)` is the active group (`0 <= start <= end <= 32` and `end - start <= 8`; the CUDA kernel clamps `end` to `start + 8`).
 1. **Shift.** Block slot `i` is predicted by logits row `max(i-1, 0)`.
 2. **Probabilities exactly as the reference rounds them.** For each slot, softmax over the row is accumulated in fp32 and each probability is **rounded to bf16**. The guess is the **first** vocabulary index whose rounded probability is the largest, and the confidence is that rounded value. This is not the same as the raw-logit argmax: bf16 logits `[0, 0.001]` round to probabilities `[0.5, 0.5]`, so index 0 wins. A fast version finds the row max and the fp32 sum of `exp(l - max)` in one pass, then finds the first index whose rounded probability equals the rounded maximum.
 3. **Eligible slots** are those in `[start, end)` whose token is still `mask_id`. All others count as confidence −∞.
