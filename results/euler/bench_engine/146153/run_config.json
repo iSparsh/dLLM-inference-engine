@@ -1,0 +1,9 @@
+{
+  "prompts": 10,
+  "repeats": 3,
+  "tau": 0.9,
+  "capacity": 1024,
+  "iters": 30,
+  "run_id": "146153",
+  "gpu": "NVIDIA RTX 4000 Ada Generation"
+}
