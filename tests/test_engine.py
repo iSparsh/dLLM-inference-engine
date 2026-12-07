@@ -6,9 +6,11 @@ DLLM_OURS takes a comma-separated op list, or "all".
 """
 
 import contextlib
+import gc
 import json
 import os
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -50,7 +52,14 @@ def prompt(tok, name: str, device) -> torch.Tensor:
 @pytest.fixture(scope="module")
 def dllm_engine(checkpoint):
     model, tok = checkpoint
-    return model, tok, Engine(model, "dllm", capacity=1024)
+    engine = Engine(model, "dllm", capacity=1024)
+    try:
+        yield model, tok, engine
+    finally:
+        del engine
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
 
 
 @pytest.mark.slow
@@ -107,6 +116,10 @@ def test_ar_parity(checkpoint) -> None:
         ulp = 2.0 ** (torch.floor(torch.log2(top.float().abs())) - 7)
         for token in (got[at], expected[at]):
             assert top - logits[token] <= ulp, f"not a near-tie at {at}: {question!r}"
+    del engine
+    gc.collect()
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
 
 
 @contextlib.contextmanager
@@ -123,10 +136,23 @@ def backends_set(names: list[str]):
 
 
 def graph_and_eager(model, mode: str, run, **kwargs) -> tuple:
-    """Run the same generation on a graph engine and an eager one; return both."""
+    """Run the same generation on a graph engine and an eager one sequentially to fit 8 GB VRAM."""
     graph = Engine(model, mode, capacity=1024, **kwargs)
+    got_graph = run(graph)
+    graph_info = SimpleNamespace(effective_bucket=graph.effective_bucket, stats=graph.stats)
+    del graph
+    gc.collect()
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+
     eager = Engine(model, mode, capacity=1024, graphs=False, **kwargs)
-    return graph, run(graph), eager, run(eager)
+    got_eager = run(eager)
+    eager_info = SimpleNamespace(stats=eager.stats)
+    del eager
+    gc.collect()
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+    return graph_info, got_graph, eager_info, got_eager
 
 
 @pytest.mark.slow
@@ -182,10 +208,16 @@ def test_packed_qkv_single_pass_and_graph_parity(checkpoint) -> None:
     assert torch.equal(got_graph, got_eager)
     assert graph.stats.passes == eager.stats.passes
 
-    net = SinglePass(model, capacity=64, block_size=BLOCK)
-    block = ids[:BLOCK]
-    net.start.fill_(0)
-    separate = net.forward(block, 64, stock_attention=True)
-    net.start.fill_(0)
-    packed = net.forward(block, 64, stock_attention=True, packed_qkv=True)
-    assert (separate.float() - packed.float()).abs().max() <= 0.05
+    net = SinglePass(model, capacity=64, block_size=BLOCK, packed_qkv=True)
+    try:
+        block = ids[:BLOCK]
+        net.start.fill_(0)
+        separate = net.forward(block, 64, stock_attention=True)
+        net.start.fill_(0)
+        packed = net.forward(block, 64, stock_attention=True, packed_qkv=True)
+        assert (separate.float() - packed.float()).abs().max() <= 0.05
+    finally:
+        del net
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()

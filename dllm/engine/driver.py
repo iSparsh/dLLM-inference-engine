@@ -66,7 +66,9 @@ class Engine:
             raise ValueError("Choose mode='dllm' or 'ar'.")
         self.mode, self.capacity, self.bucket = mode, capacity, bucket
         self.packed_qkv = packed_qkv
-        self.net = SinglePass(model, capacity, BLOCK if mode == "dllm" else 1)
+        self.net = SinglePass(
+            model, capacity, BLOCK if mode == "dllm" else 1, packed_qkv=packed_qkv
+        )
         device = self.net.start.device
         self.graphs = graphs and device.type == "cuda"
         long = dict(device=device, dtype=torch.long)
