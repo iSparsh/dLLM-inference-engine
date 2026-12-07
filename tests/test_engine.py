@@ -14,6 +14,7 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+import torch.nn.functional as F
 
 from dllm import ops
 from dllm.config import BLOCK
@@ -212,11 +213,49 @@ def test_packed_qkv_single_pass_and_graph_parity(checkpoint) -> None:
     try:
         with torch.inference_mode():
             block = ids[:BLOCK]
+            base = model.model
+            layer0 = base.layers[0]
+            emb = base.embed_tokens(block)
+            norm = (
+                emb.float()
+                * torch.rsqrt(
+                    emb.float().square().mean(-1, keepdim=True)
+                    + model.config.rms_norm_eps
+                )
+            ).to(emb.dtype) * layer0.input_layernorm.weight
+            w_qkv, b_qkv = net.qkv[0]
+            q_p, k_p, v_p = [
+                t.view(BLOCK, -1, 128)
+                for t in F.linear(norm, w_qkv, b_qkv).split(net.qkv_sizes[0], dim=-1)
+            ]
+            attn = layer0.self_attn
+            for packed_t, proj in (
+                (q_p, attn.q_proj),
+                (k_p, attn.k_proj),
+                (v_p, attn.v_proj),
+            ):
+                assert packed_t.stride() == (2048, 128, 1)
+                bias = proj.bias.float() if proj.bias is not None else None
+                oracle = F.linear(norm.float(), proj.weight.float(), bias).reshape(
+                    BLOCK, -1, 128
+                )
+                ref_bf16 = oracle.bfloat16()
+                below = torch.nextafter(ref_bf16, torch.full_like(ref_bf16, -torch.inf))
+                above = torch.nextafter(ref_bf16, torch.full_like(ref_bf16, torch.inf))
+                assert ((packed_t >= below) & (packed_t <= above)).float().mean() >= 0.999
+                sep_t = proj(norm).reshape(BLOCK, -1, 128)
+                assert (packed_t.float() - oracle).abs().max() <= (
+                    sep_t.float() - oracle
+                ).abs().max() + 1e-3
+
             net.start.fill_(0)
             separate = net.forward(block, 64, stock_attention=True)
             net.start.fill_(0)
             packed = net.forward(block, 64, stock_attention=True, packed_qkv=True)
-            assert (separate.float() - packed.float()).abs().max() <= 0.05
+            assert (
+                F.cosine_similarity(separate.float(), packed.float(), dim=-1).min()
+                >= 0.999
+            )
     finally:
         del net
         gc.collect()

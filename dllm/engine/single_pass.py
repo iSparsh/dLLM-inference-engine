@@ -104,8 +104,8 @@ class SinglePass:
 
         stock_attention uses PyTorch SDPA for prefill, which has arbitrary query length.
 
-        packed_qkv runs one [M,1536]x[1536,2560] GEMM for Q, K and V instead of three.
-        The split views keep a contiguous last dimension of 128 (outer stride 2560), which
+        packed_qkv runs one [M,1536]x[1536,2048] GEMM for Q, K and V instead of three.
+        The split views keep a contiguous last dimension of 128 (outer stride 2048), which
         the ops accept without a copy. The GEMM shape differs, so bf16 rounding can differ
         slightly from HF's separate projections.
         """
