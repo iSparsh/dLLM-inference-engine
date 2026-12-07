@@ -23,8 +23,24 @@ from dllm import ops
 from dllm.config import BLOCK, EOS
 from dllm.engine import Engine
 from dllm.models import load
-from dllm.prompts import gsm8k_prompt_ids
+from dllm.prompts import gsm8k_prompt_ids, prose_prompt_ids
 from dllm.results import ResultWriter
+
+
+def load_prompt_items(prompts_file: Path, count: int | None = None) -> list[dict]:
+    """Load prompt dicts from JSONL, optionally truncated to the first count items."""
+    lines = [l for l in prompts_file.read_text().splitlines() if l.strip()]
+    if count is not None:
+        lines = lines[:count]
+    return [json.loads(l) for l in lines]
+
+
+def build_prompt_ids(tok, item: dict, prompt_kind: str, device: torch.device) -> torch.Tensor:
+    """Format one prompt item with the GSM8K or prose template."""
+    if prompt_kind == "gsm8k":
+        return gsm8k_prompt_ids(tok, item["question"], device)
+    text = item.get("prompt") if "prompt" in item else item["question"]
+    return prose_prompt_ids(tok, text, device)
 
 
 def through_stop(out: torch.Tensor, n: int, stops: set[int]) -> int:
@@ -42,6 +58,17 @@ def main() -> None:
     p.add_argument("--engine", choices=["reference", "ours"], default="ours")
     p.add_argument("--tau", type=float, default=0.9)
     p.add_argument("--prompts", type=int, default=10)
+    p.add_argument(
+        "--prompts-file",
+        default="eval/gsm8k_100.jsonl",
+        help="JSONL prompt file ('question' or 'prompt' key)",
+    )
+    p.add_argument(
+        "--prompt-kind",
+        choices=["gsm8k", "prose"],
+        default="gsm8k",
+        help="Prompt template: gsm8k appends #### instruction; prose uses raw user prompt",
+    )
     p.add_argument("--max-new-tokens", type=int, default=512)
     p.add_argument("--capacity", type=int, default=1024)
     p.add_argument(
@@ -81,8 +108,8 @@ def main() -> None:
         ops.set_backend(name, "ours")
 
     model, tok = load(a.model, local_only=True)
-    items = [json.loads(l) for l in Path("eval/gsm8k_100.jsonl").read_text().splitlines()[: a.prompts]]
-    prompts = [gsm8k_prompt_ids(tok, item["question"], model.device) for item in items]
+    items = load_prompt_items(Path(a.prompts_file), a.prompts)
+    prompts = [build_prompt_ids(tok, item, a.prompt_kind, model.device) for item in items]
     if a.model == "dllm":
         stops = {EOS}
     else:
@@ -139,6 +166,8 @@ def main() -> None:
         {
             "tag": a.tag or None,
             "repeat": a.repeat,
+            "suite": a.prompt_kind,
+            "prompts_file": str(a.prompts_file),
             "engine": "hf" if a.engine == "reference" else "ours",
             "model": a.model,
             "tau": a.tau if a.model == "dllm" else None,
@@ -171,6 +200,7 @@ def main() -> None:
             "ms_total": round(ms, 2),
             "ms_per_pass": round(ms / passes, 3),
             "tok_per_s": round(gen * 1000 / ms, 2),
+            "tokens_per_pass": round(gen / passes, 4),
         }
         if ours and a.model == "dllm":
             row.update(
