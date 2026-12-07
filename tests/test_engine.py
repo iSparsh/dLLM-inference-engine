@@ -5,15 +5,21 @@ Run after switching ops to your CUDA backend, e.g.
 DLLM_OURS takes a comma-separated op list, or "all".
 """
 
+import contextlib
+import gc
 import json
 import os
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 import torch
+import torch.nn.functional as F
 
 from dllm import ops
+from dllm.config import BLOCK
 from dllm.engine import Engine
+from dllm.engine.single_pass import SinglePass
 from dllm.prompts import gsm8k_prompt_ids
 from dllm.reference_decode import decode
 
@@ -47,7 +53,14 @@ def prompt(tok, name: str, device) -> torch.Tensor:
 @pytest.fixture(scope="module")
 def dllm_engine(checkpoint):
     model, tok = checkpoint
-    return model, tok, Engine(model, "dllm", capacity=1024)
+    engine = Engine(model, "dllm", capacity=1024)
+    try:
+        yield model, tok, engine
+    finally:
+        del engine
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
 
 
 @pytest.mark.slow
@@ -104,3 +117,147 @@ def test_ar_parity(checkpoint) -> None:
         ulp = 2.0 ** (torch.floor(torch.log2(top.float().abs())) - 7)
         for token in (got[at], expected[at]):
             assert top - logits[token] <= ulp, f"not a near-tie at {at}: {question!r}"
+    del engine
+    gc.collect()
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+
+
+@contextlib.contextmanager
+def backends_set(names: list[str]):
+    """Switch the named ops to the CUDA backend, restoring the previous backends after."""
+    saved = ops.available()
+    for name in names:
+        ops.set_backend(name, "ours")
+    try:
+        yield
+    finally:
+        for name, backend in saved.items():
+            ops.set_backend(name, backend)
+
+
+def graph_and_eager(model, mode: str, run, **kwargs) -> tuple:
+    """Run the same generation on a graph engine and an eager one sequentially to fit 8 GB VRAM."""
+    graph = Engine(model, mode, capacity=1024, **kwargs)
+    got_graph = run(graph)
+    graph_info = SimpleNamespace(effective_bucket=graph.effective_bucket, stats=graph.stats)
+    del graph
+    gc.collect()
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+
+    eager = Engine(model, mode, capacity=1024, graphs=False, **kwargs)
+    got_eager = run(eager)
+    eager_info = SimpleNamespace(stats=eager.stats)
+    del eager
+    gc.collect()
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+    return graph_info, got_graph, eager_info, got_eager
+
+
+@pytest.mark.slow
+def test_k2_drops_buckets_and_graph_matches_eager(checkpoint) -> None:
+    """With K2 on there is one graph per pass kind however far the cache grows."""
+    model, tok = checkpoint
+    ids = prompt(tok, "gsm0", model.device)
+    with backends_set(["block_attention"]):
+        graph, got_graph, eager, got_eager = graph_and_eager(
+            model, "dllm", lambda e: e.generate(ids, 256, 0.9)
+        )
+        assert graph.effective_bucket == 1024
+        assert graph.stats.captures == 2  # one denoise graph and one commit graph
+    assert torch.equal(got_graph, got_eager)
+    assert graph.stats.passes == eager.stats.passes
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize("checkpoint", ["ar"], indirect=True)
+def test_k2_ar_drops_buckets_and_graph_matches_eager(checkpoint) -> None:
+    model, tok = checkpoint
+    ids = gsm8k_prompt_ids(tok, QUESTIONS[0], model.device)
+    with backends_set(["block_attention"]):
+        graph, got_graph, eager, got_eager = graph_and_eager(
+            model, "ar", lambda e: e.ar_generate(ids, 128)
+        )
+        assert graph.effective_bucket == 1024
+        assert graph.stats.captures == 1
+    assert torch.equal(got_graph, got_eager)
+
+
+@pytest.mark.slow
+def test_all_five_ops_graph_matches_eager(checkpoint) -> None:
+    model, tok = checkpoint
+    ids = prompt(tok, "gsm0", model.device)
+    five = ["add_rmsnorm", "rope_kv_write", "block_attention", "silu_mul", "select_commit"]
+    with backends_set(five):
+        graph, got_graph, eager, got_eager = graph_and_eager(
+            model, "dllm", lambda e: e.generate(ids, 128, 0.9), packed_qkv=True
+        )
+        assert graph.stats.captures == 2
+    assert torch.equal(got_graph, got_eager)
+    assert graph.stats.passes == eager.stats.passes
+
+
+@pytest.mark.slow
+def test_packed_qkv_single_pass_and_graph_parity(checkpoint) -> None:
+    model, tok = checkpoint
+    ids = prompt(tok, "gsm0", model.device)
+    graph, got_graph, eager, got_eager = graph_and_eager(
+        model, "dllm", lambda e: e.generate(ids, 128, 0.9), packed_qkv=True
+    )
+    assert torch.equal(got_graph, got_eager)
+    assert graph.stats.passes == eager.stats.passes
+
+    net = SinglePass(model, capacity=64, block_size=BLOCK, packed_qkv=True)
+    try:
+        with torch.inference_mode():
+            block = ids[:BLOCK]
+            base = model.model
+            layer0 = base.layers[0]
+            emb = base.embed_tokens(block)
+            norm = (
+                emb.float()
+                * torch.rsqrt(
+                    emb.float().square().mean(-1, keepdim=True)
+                    + model.config.rms_norm_eps
+                )
+            ).to(emb.dtype) * layer0.input_layernorm.weight
+            w_qkv, b_qkv = net.qkv[0]
+            q_p, k_p, v_p = [
+                t.view(BLOCK, -1, 128)
+                for t in F.linear(norm, w_qkv, b_qkv).split(net.qkv_sizes[0], dim=-1)
+            ]
+            attn = layer0.self_attn
+            for packed_t, proj in (
+                (q_p, attn.q_proj),
+                (k_p, attn.k_proj),
+                (v_p, attn.v_proj),
+            ):
+                assert packed_t.stride() == (2048, 128, 1)
+                bias = proj.bias.float() if proj.bias is not None else None
+                oracle = F.linear(norm.float(), proj.weight.float(), bias).reshape(
+                    BLOCK, -1, 128
+                )
+                ref_bf16 = oracle.bfloat16()
+                below = torch.nextafter(ref_bf16, torch.full_like(ref_bf16, -torch.inf))
+                above = torch.nextafter(ref_bf16, torch.full_like(ref_bf16, torch.inf))
+                assert ((packed_t >= below) & (packed_t <= above)).float().mean() >= 0.999
+                sep_t = proj(norm).reshape(BLOCK, -1, 128)
+                assert (packed_t.float() - oracle).abs().max() <= (
+                    sep_t.float() - oracle
+                ).abs().max() + 1e-3
+
+            net.start.fill_(0)
+            separate = net.forward(block, 64, stock_attention=True)
+            net.start.fill_(0)
+            packed = net.forward(block, 64, stock_attention=True, packed_qkv=True)
+            assert (
+                F.cosine_similarity(separate.float(), packed.float(), dim=-1).min()
+                >= 0.999
+            )
+    finally:
+        del net
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()

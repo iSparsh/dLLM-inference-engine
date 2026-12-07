@@ -102,13 +102,17 @@ def engine_decoder(
     max_new_tokens: int,
     tau: float,
     longest_prompt: int,
+    bucket: int | None = None,
+    packed_qkv: bool = False,
 ) -> tuple[Decoder, dict]:
     """The decoder, which returns output ids with the prompt and passes after prefill as
     the engine counts them, and the engine settings to record with the results."""
     from dllm.engine import Engine
 
     longest_sequence = longest_prompt + max_new_tokens + BLOCK
-    engine = Engine(model, model_name, capacity=longest_sequence)
+    engine = Engine(
+        model, model_name, capacity=longest_sequence, bucket=bucket, packed_qkv=packed_qkv
+    )
     engine.prepare(longest_sequence, tau)
 
     def run(prompt_ids: Tensor) -> tuple[Tensor, int]:
@@ -120,9 +124,11 @@ def engine_decoder(
 
     engine_metadata = {
         "capacity": engine.capacity,
-        "bucket": engine.bucket,
+        "bucket": engine.effective_bucket,
         "graphs": engine.graphs,
-        "prefill_attention": "torch",
+        "captures": engine.stats.captures,
+        "packed_qkv": engine.packed_qkv,
+        "prefill_attention": engine.prefill_attention,
     }
     return run, engine_metadata
 
@@ -150,6 +156,17 @@ def main() -> None:
         help="with --engine ours: comma-separated ops to run on our CUDA kernels, or 'all'",
     )
     parser.add_argument("--tau", type=float, default=0.9, help="dLLM threshold")
+    parser.add_argument(
+        "--bucket",
+        type=int,
+        default=None,
+        help="Engine attention cache bucket (default: auto; 0 disables)",
+    )
+    parser.add_argument(
+        "--packed-qkv",
+        action="store_true",
+        help="Engine: pack Q/K/V weights into one linear call during decode",
+    )
     parser.add_argument("--max-new-tokens", type=int, default=512)
     parser.add_argument("--limit", type=int, help="run only the first N problems")
     extra_commits = parser.add_mutually_exclusive_group()
@@ -218,7 +235,13 @@ def main() -> None:
     if args.engine == "ours":
         longest_prompt = max(len(prompt_ids) for prompt_ids in prompts.values())
         run_decoder, engine_metadata = engine_decoder(
-            model, args.model, args.max_new_tokens, args.tau, longest_prompt
+            model,
+            args.model,
+            args.max_new_tokens,
+            args.tau,
+            longest_prompt,
+            bucket=args.bucket,
+            packed_qkv=args.packed_qkv,
         )
     else:
         run_decoder = reference_decoder(

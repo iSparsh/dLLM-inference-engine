@@ -44,7 +44,21 @@ def main() -> None:
     p.add_argument("--prompts", type=int, default=10)
     p.add_argument("--max-new-tokens", type=int, default=512)
     p.add_argument("--capacity", type=int, default=1024)
-    p.add_argument("--bucket", type=int, default=256)
+    p.add_argument(
+        "--bucket",
+        type=int,
+        default=None,
+        help="Attention cache bucket (default: auto, drops buckets when K2 is on; 0 disables)",
+    )
+    p.add_argument(
+        "--packed-qkv",
+        action="store_true",
+        help="Pack Q/K/V weights into one linear call during decode",
+    )
+    p.add_argument("--tag", default="", help="Optional experiment tag stored in metadata")
+    p.add_argument(
+        "--repeat", type=int, default=None, help="Optional repeat index stored in metadata"
+    )
     p.add_argument("--ours", default="", help="ops to run on the CUDA backend: comma list or 'all'")
     p.add_argument("--out-dir", default="engine", help="experiment folder under results/")
     a = p.parse_args()
@@ -84,7 +98,9 @@ def main() -> None:
             extra = {"attention_mask": torch.ones_like(ids[None])} if a.model == "ar" else {}
             return model.generate(ids[None], **kw, **extra)[0], calls
     else:
-        engine = Engine(model, a.model, capacity=a.capacity, bucket=a.bucket)
+        engine = Engine(
+            model, a.model, capacity=a.capacity, bucket=a.bucket, packed_qkv=a.packed_qkv
+        )
         engine.prepare(max(len(i) for i in prompts) + a.max_new_tokens + BLOCK, a.tau)
 
         def run(ids: torch.Tensor) -> tuple[torch.Tensor, int]:
@@ -95,19 +111,26 @@ def main() -> None:
             prefill = int(a.model == "ar" or len(ids) > BLOCK)
             return out, engine.stats.passes + prefill
 
-    run(prompts[0])  # warm-up: clocks, cuBLAS handles, any lazy capture
+    # Warm up before the writer so captures are final and the clocks are sampled warm.
+    run(prompts[0])
+    ours = a.engine == "ours"
     writer = ResultWriter(
         a.out_dir,
         {
+            "tag": a.tag or None,
+            "repeat": a.repeat,
             "engine": "hf" if a.engine == "reference" else "ours",
             "model": a.model,
             "tau": a.tau if a.model == "dllm" else None,
             "block_size": BLOCK if a.model == "dllm" else 1,
             "sub_block": 8 if a.model == "dllm" else None,
             "max_new_tokens": a.max_new_tokens,
-            "capacity": a.capacity if a.engine == "ours" else None,
-            "bucket": a.bucket if a.engine == "ours" else None,
-            "graphs": a.engine == "ours",
+            "capacity": a.capacity if ours else None,
+            "bucket": engine.effective_bucket if ours else None,
+            "graphs": ours,
+            "packed_qkv": a.packed_qkv if ours else False,
+            "captures": engine.stats.captures if ours else None,
+            "prefill_attention": engine.prefill_attention if ours else None,
         },
     )
     total_ms = total_tokens = 0.0

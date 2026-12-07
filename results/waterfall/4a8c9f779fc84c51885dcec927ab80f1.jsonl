@@ -1,0 +1,10 @@
+{"prompt_id": "gsm8k-0005", "prompt_tokens": 90, "gen_tokens": 171, "passes": 99, "ms_total": 1447.14, "ms_per_pass": 14.618, "tok_per_s": 118.16, "run_id": "4a8c9f779fc84c51885dcec927ab80f1"}
+{"prompt_id": "gsm8k-0017", "prompt_tokens": 92, "gen_tokens": 249, "passes": 119, "ms_total": 1741.54, "ms_per_pass": 14.635, "tok_per_s": 142.98, "run_id": "4a8c9f779fc84c51885dcec927ab80f1"}
+{"prompt_id": "gsm8k-0021", "prompt_tokens": 80, "gen_tokens": 163, "passes": 92, "ms_total": 1345.4, "ms_per_pass": 14.624, "tok_per_s": 121.15, "run_id": "4a8c9f779fc84c51885dcec927ab80f1"}
+{"prompt_id": "gsm8k-0052", "prompt_tokens": 96, "gen_tokens": 206, "passes": 132, "ms_total": 1940.38, "ms_per_pass": 14.7, "tok_per_s": 106.16, "run_id": "4a8c9f779fc84c51885dcec927ab80f1"}
+{"prompt_id": "gsm8k-0054", "prompt_tokens": 116, "gen_tokens": 156, "passes": 87, "ms_total": 1276.02, "ms_per_pass": 14.667, "tok_per_s": 122.25, "run_id": "4a8c9f779fc84c51885dcec927ab80f1"}
+{"prompt_id": "gsm8k-0055", "prompt_tokens": 84, "gen_tokens": 142, "passes": 72, "ms_total": 1051.97, "ms_per_pass": 14.611, "tok_per_s": 134.99, "run_id": "4a8c9f779fc84c51885dcec927ab80f1"}
+{"prompt_id": "gsm8k-0079", "prompt_tokens": 82, "gen_tokens": 140, "passes": 76, "ms_total": 1111.63, "ms_per_pass": 14.627, "tok_per_s": 125.94, "run_id": "4a8c9f779fc84c51885dcec927ab80f1"}
+{"prompt_id": "gsm8k-0092", "prompt_tokens": 85, "gen_tokens": 129, "passes": 51, "ms_total": 746.22, "ms_per_pass": 14.632, "tok_per_s": 172.87, "run_id": "4a8c9f779fc84c51885dcec927ab80f1"}
+{"prompt_id": "gsm8k-0102", "prompt_tokens": 99, "gen_tokens": 264, "passes": 137, "ms_total": 2007.92, "ms_per_pass": 14.656, "tok_per_s": 131.48, "run_id": "4a8c9f779fc84c51885dcec927ab80f1"}
+{"prompt_id": "gsm8k-0120", "prompt_tokens": 75, "gen_tokens": 245, "passes": 74, "ms_total": 1083.31, "ms_per_pass": 14.639, "tok_per_s": 226.16, "run_id": "4a8c9f779fc84c51885dcec927ab80f1"}

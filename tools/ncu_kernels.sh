@@ -1,0 +1,93 @@
+#!/usr/bin/env bash
+# Deferred post-reboot Nsight Compute (ncu) roofline profiling for all five CUDA kernels.
+#
+# Usage (from repository root after reboot enables RmProfilingAdminOnly=0):
+#   tools/ncu_kernels.sh
+#
+# Writes raw .ncu-rep reports to gitignored artifacts/ncu/ and exports CSV metric tables
+# to results/ncu/<kernel>.csv (commit the CSVs; never commit .ncu-rep).
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+command -v ncu >/dev/null 2>&1 || {
+  echo "error: ncu not found on PATH" >&2
+  exit 1
+}
+[[ -x .venv/bin/python ]] || {
+  echo "error: .venv/bin/python missing; run 'uv sync --locked' first" >&2
+  exit 1
+}
+
+profile=$(powerprofilesctl get 2>/dev/null || echo "unknown")
+if [[ "$profile" != "performance" ]]; then
+  echo "error: power profile is '$profile' (expected 'performance')" >&2
+  exit 1
+fi
+
+ac_ok=0
+for supply in /sys/class/power_supply/*; do
+  [[ -d "$supply" ]] || continue
+  if [[ -r "$supply/type" && "$(cat "$supply/type")" == "Mains" ]]; then
+    if [[ -r "$supply/online" && "$(cat "$supply/online")" == "1" ]]; then
+      ac_ok=1
+      break
+    fi
+  fi
+done
+if [[ "$ac_ok" != "1" ]]; then
+  echo "error: laptop is not on AC mains power; plug in before profiling" >&2
+  exit 1
+fi
+
+if [[ -r /proc/driver/nvidia/params ]]; then
+  if grep -qE '^RmProfilingAdminOnly:\s*1\b' /proc/driver/nvidia/params; then
+    echo "error: RmProfilingAdminOnly is 1; reboot first so GPU performance counters take effect." >&2
+    exit 1
+  fi
+fi
+
+mkdir -p artifacts/ncu results/ncu
+
+# Ensure the CUDA extension is compiled before invoking ncu.
+CUDA_HOME="${CUDA_HOME:-/opt/cuda}" .venv/bin/python -c "from dllm.ops import cuda; cuda.load()"
+
+profile_one() {
+  local name="$1"
+  shift
+  local rep="artifacts/ncu/${name}"
+  local csv="results/ncu/${name}.csv"
+  echo "=== Profiling ${name} ==="
+  CUDA_HOME="${CUDA_HOME:-/opt/cuda}" ncu --set full --force-overwrite -o "$rep" \
+    .venv/bin/python bench/bench_op.py "$@" --iters 3
+  ncu --import "${rep}.ncu-rep" --csv --page details > "$csv"
+  echo "Exported CSV: $csv"
+  .venv/bin/python - "$csv" <<'PY'
+import csv, sys
+path = sys.argv[1]
+wanted = (
+    "Duration",
+    "Memory Throughput",
+    "DRAM Throughput",
+    "Achieved Occupancy",
+    "Compute (SM) Throughput",
+    "Stall",
+)
+with open(path, newline="") as f:
+    reader = csv.DictReader(f)
+    for row in reader:
+        metric = row.get("Metric Name", "")
+        if any(w in metric for w in wanted):
+            kname = row.get("Kernel Name", "")[:60]
+            val = row.get("Metric Value", "")
+            unit = row.get("Metric Unit", "")
+            print(f"  {kname:60s} | {metric}: {val} {unit}")
+PY
+}
+
+profile_one k2_block_attention --op block_attention --backend ours --m 32 --L 1024
+profile_one k1_select_commit   --op select_commit   --backend ours --m 32
+profile_one k3_rope_kv_write   --op rope_kv_write   --backend ours --m 32
+profile_one k3_add_rmsnorm     --op add_rmsnorm     --backend ours --m 32
+profile_one k3_silu_mul        --op silu_mul        --backend ours --m 32
+
+echo "Done. Raw reports in artifacts/ncu/*.ncu-rep; CSV summaries in results/ncu/*.csv."

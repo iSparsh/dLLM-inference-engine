@@ -1,0 +1,35 @@
+{
+  "model": "dllm",
+  "tau": 0.9,
+  "ours": [
+    "add_rmsnorm"
+  ],
+  "prompt_id": "gsm8k-0005",
+  "prompt_tokens": 90,
+  "max_new_tokens": 128,
+  "capacity": 1024,
+  "packed_qkv": false,
+  "gpu": "NVIDIA GeForce RTX 4060 Laptop GPU",
+  "driver": "620.85.02",
+  "clocks": {
+    "sm_mhz": 2535,
+    "mem_mhz": 8001,
+    "power_limit_w": null,
+    "default_power_limit_w": 80.0
+  },
+  "power_profile": "performance",
+  "ac_online": true,
+  "git_sha": "7e662fb5c286e081ba8b439d6e95352c644220c1",
+  "host": "victus-cachyos",
+  "torch": "2.14.1+cu130",
+  "ops": {
+    "add_rmsnorm": "torch",
+    "rope_kv_write": "torch",
+    "block_attention": "torch",
+    "silu_mul": "torch",
+    "select_commit": "torch",
+    "example_axpy": "torch"
+  },
+  "run_id": "ce45f467c8894802a1f2569fa4d25312",
+  "slurm_job_id": null
+}

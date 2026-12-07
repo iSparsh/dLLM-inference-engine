@@ -13,7 +13,11 @@ from .. import ops
 class SinglePass:
     @torch.inference_mode()
     def __init__(
-        self, model: PreTrainedModel, capacity: int = 4096, block_size: int = 32
+        self,
+        model: PreTrainedModel,
+        capacity: int = 4096,
+        block_size: int = 32,
+        packed_qkv: bool = False,
     ) -> None:
         self.model, self.block_size = model, block_size
         base = model.model
@@ -26,6 +30,39 @@ class SinglePass:
         self.cos, self.sin = c[0], s[0]
         self.gate_up = [
             torch.cat((l.mlp.gate_proj.weight, l.mlp.up_proj.weight))
+            for l in base.layers
+        ]
+        self.qkv_sizes = [
+            (
+                l.self_attn.q_proj.out_features,
+                l.self_attn.k_proj.out_features,
+                l.self_attn.v_proj.out_features,
+            )
+            for l in base.layers
+        ]
+        self.qkv = self._pack_qkv(base) if packed_qkv else None
+
+    @staticmethod
+    def _pack_qkv(base: object) -> list[tuple[Tensor, Tensor | None]]:
+        return [
+            (
+                torch.cat(
+                    (
+                        l.self_attn.q_proj.weight,
+                        l.self_attn.k_proj.weight,
+                        l.self_attn.v_proj.weight,
+                    )
+                ),
+                torch.cat(
+                    (
+                        l.self_attn.q_proj.bias,
+                        l.self_attn.k_proj.bias,
+                        l.self_attn.v_proj.bias,
+                    )
+                )
+                if l.self_attn.q_proj.bias is not None
+                else None,
+            )
             for l in base.layers
         ]
 
@@ -52,6 +89,7 @@ class SinglePass:
         packed: bool = True,
         *,
         stock_attention: bool = False,
+        packed_qkv: bool = False,
     ) -> Tensor:
         """Return [M,V] logits, or [1,V] with last_only. Ensure start+M <= length.
 
@@ -65,8 +103,15 @@ class SinglePass:
         M <= 32 but not for M = 64 or 96, so prefill uses the unpacked form for parity.
 
         stock_attention uses PyTorch SDPA for prefill, which has arbitrary query length.
+
+        packed_qkv runs one [M,1536]x[1536,2048] GEMM for Q, K and V instead of three.
+        The split views keep a contiguous last dimension of 128 (outer stride 2048), which
+        the ops accept without a copy. The GEMM shape differs, so bf16 rounding can differ
+        slightly from HF's separate projections.
         """
         base = self.model.model
+        if packed_qkv and self.qkv is None:
+            self.qkv = self._pack_qkv(base)
         k_cache, v_cache = self.k[:, :, :length], self.v[:, :, :length]
         residual = base.embed_tokens(ids)
         attention = ops.reference.block_attention if stock_attention else ops.block_attention
@@ -79,10 +124,17 @@ class SinglePass:
                 eps=self.model.config.rms_norm_eps,
             )
             a = layer.self_attn
-            q, k, v = [
-                proj(norm).reshape(len(ids), -1, 128)
-                for proj in (a.q_proj, a.k_proj, a.v_proj)
-            ]
+            if packed_qkv:
+                w_qkv, b_qkv = self.qkv[i]
+                q, k, v = [
+                    t.view(len(ids), -1, 128)
+                    for t in F.linear(norm, w_qkv, b_qkv).split(self.qkv_sizes[i], dim=-1)
+                ]
+            else:
+                q, k, v = [
+                    proj(norm).reshape(len(ids), -1, 128)
+                    for proj in (a.q_proj, a.k_proj, a.v_proj)
+                ]
             ops.rope_kv_write(
                 q=q,
                 k=k,

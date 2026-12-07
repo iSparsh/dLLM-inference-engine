@@ -94,7 +94,7 @@ block_attention(q: bf16[M, 12, 128], k_cache: bf16[2, Lmax, 128], v_cache: bf16[
                 q_start: int32[1] (device), block_size: int) -> out: bf16[M, 12, 128]
 ```
 Query row `i` sits at absolute position `p = q_start + i`. It attends to cache slots `j` in `[0, q_start + M)` with `j // block_size <= p // block_size`. So `block_size = 32` is the dLLM rule (bidirectional inside a block, causal across blocks) and `block_size = 1` is ordinary causal attention for AR mode. The bound `j < q_start + M` matters: the cache is allocated at full capacity, and slots past the current block hold stale data (the driver initializes the cache to zeros so they are at least finite). Query head `h` uses KV head `h // 6`. Scale `1/sqrt(128)`, softmax in fp32.
-Must support `M ∈ {1, 32, 64}` and `q_start + M ≤ Lmax`. The engine uses PyTorch for prompt prefill, which can have an arbitrary query length (K2 also accepts any multiple of 32 for dLLM prefill). Backend selection for K2 applies to decode passes.
+Must support `M ∈ {1, 32, 64}` and `q_start + M ≤ Lmax`. The engine uses PyTorch for prompt prefill, which can have an arbitrary query length (K2 also accepts any multiple of 32 for dLLM prefill). Backend selection for K2 applies to decode passes, and the engine also uses K2 for block-aligned dLLM prefill (and single-row prefill); unaligned AR prompt lengths fall back to PyTorch SDPA. When K2 is active the engine drops its attention length buckets and passes the whole cache (`Engine.effective_bucket == capacity`), because K2 bounds its own work by `q_start + M`.
 Tolerance: the tests compute the same math in fp32 as the oracle. Your output must be within 2e-2 of it (max abs diff), and no further from it than the stock bf16 PyTorch op is.
 **Performance note.** The PyTorch reference always works over the whole `Lmax` cache, so it costs ~9 ms per pass at `Lmax = 4096` whatever the context; the engine must not run it at full capacity. See `docs/research/reference-profile.md` for the HF path's cost by context length.
 **Not covered yet: P3 branches.** P3 (two speculative versions of the *same* block) needs both halves at the same positions, the same prefix, and each half attending only to its own block. Consecutive `M = 64` rows (two different blocks) cannot express that. If the P3 hit rate justifies building it, the Engine slice will add a two-branch variant here first.
@@ -174,6 +174,7 @@ Every timed or graded run appends JSON lines to `results/<experiment>/<run_id>.j
 // meta: written once per run
 {"run_id": "...", "git_sha": "...", "host": "...", "gpu": "NVIDIA GeForce RTX 4060 Laptop GPU",
  "driver": "...", "torch": "...", "clocks": {"sm_mhz": 2370, "mem_mhz": 8001, "power_limit_w": 80},
+ "power_profile": "performance" | null, "ac_online": true | false | null,
  "engine": "reference" | "ours" | "llamacpp" | "hf", "model": "dllm" | "ar",
  "tau": 0.9, "block_size": 32, "sub_block": 8, "ops": {"block_attention": "ours", ...}}
 // one row per prompt
@@ -182,7 +183,7 @@ Every timed or graded run appends JSON lines to `results/<experiment>/<run_id>.j
  "pred": "18", "gold": "18", "correct": true}
 ```
 
-Tokens are counted up to and including the first stop token, for both models. Charts read only these files. `power_limit_w` may be `null` when the driver doesn't report it.
+Tokens are counted up to and including the first stop token, for both models. Charts read only these files. `power_limit_w` may be `null` when the driver doesn't report it. `power_profile` (from `powerprofilesctl get`) and `ac_online` (any mains supply in `/sys/class/power_supply` reporting online) are `null` when the system does not expose them, so check them alongside `clocks` before comparing laptop runs.
 
 ## 7. GSM8K subset
 

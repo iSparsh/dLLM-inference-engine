@@ -9,13 +9,19 @@ state lives and how a pass runs:
 - The current block's 32 tokens live in a static device buffer that `select_commit`
   updates in place, so a denoise pass needs no host round trip for the tokens.
 - Denoise, commit and AR passes are captured as CUDA Graphs, one per attention length
-  bucket (and per tau and op backend set). Prefill runs eagerly.
+  bucket (and per tau, op backend set and QKV packing). Prefill runs eagerly.
 - Each pass ends with one 4-int device-to-host copy, the only synchronization:
   `[n_committed, window_done, block_done, stop]`.
 
 The stock `block_attention` reads every cache slot it is given, so each pass sees only
 the first `bucket * ceil((q_start + M) / bucket)` slots. Slots past `q_start + M` are
 masked either way, so the bucket changes the cost, not the result.
+
+When the K2 kernel (`block_attention="ours"`) is active it bounds its own work by
+`q_start`, so the default bucket becomes the whole capacity: one graph per pass kind
+instead of one per length bucket. Prefill then also runs K2 when the prompt rows are
+block-aligned (or a single row); otherwise it uses PyTorch SDPA over a bucketed length.
+An explicit `bucket` always wins (0 or less means the whole capacity).
 """
 
 from collections.abc import Callable
@@ -52,13 +58,17 @@ class Engine:
         model: PreTrainedModel,
         mode: str = "dllm",
         capacity: int = 4096,
-        bucket: int = 256,
+        bucket: int | None = None,
         graphs: bool = True,
+        packed_qkv: bool = False,
     ) -> None:
         if mode not in ("dllm", "ar"):
             raise ValueError("Choose mode='dllm' or 'ar'.")
         self.mode, self.capacity, self.bucket = mode, capacity, bucket
-        self.net = SinglePass(model, capacity, BLOCK if mode == "dllm" else 1)
+        self.packed_qkv = packed_qkv
+        self.net = SinglePass(
+            model, capacity, BLOCK if mode == "dllm" else 1, packed_qkv=packed_qkv
+        )
         device = self.net.start.device
         self.graphs = graphs and device.type == "cuda"
         long = dict(device=device, dtype=torch.long)
@@ -83,22 +93,38 @@ class Engine:
         self.captured: dict[tuple, tuple[torch.cuda.CUDAGraph, Tensor]] = {}
         self.stats = Stats()
 
+    @property
+    def effective_bucket(self) -> int:
+        """Attention length granularity: the whole capacity when K2 is on, else 256."""
+        if self.bucket is not None:
+            return self.capacity if self.bucket <= 0 else self.bucket
+        return self.capacity if ops.available()["block_attention"] == "ours" else 256
+
+    @property
+    def prefill_attention(self) -> str:
+        """Prefill attention backend: "ours", "ours_if_aligned" (AR prompts) or "torch"."""
+        if ops.available()["block_attention"] == "ours":
+            return "ours" if self.mode == "dllm" else "ours_if_aligned"
+        return "torch"
+
     # Pass bodies. Each reads the static buffers and returns int32[4] status on the device.
 
     def _denoise(self, length: int, tau: float) -> Tensor:
-        logits = self.net.forward(self.ids, length)
+        logits = self.net.forward(self.ids, length, packed_qkv=self.packed_qkv)
         stats = ops.select_commit(logits, self.ids, self.window, tau, MASK)
         stop = eos_ready(self.ids, self.gen_start, MASK, self.stop_ids)
         return torch.cat((stats, stop.int()))
 
     def _commit(self, length: int) -> Tensor:
-        logits = self.net.forward(self.ids, length)
+        logits = self.net.forward(self.ids, length, packed_qkv=self.packed_qkv)
         self.seed.copy_(logits[-1].argmax().view(1))
         stop = (self.seed == EOS).int()
         return torch.cat((stop.new_zeros(3), stop))
 
     def _ar_step(self, length: int) -> Tensor:
-        logits = self.net.forward(self.ids, length, last_only=True)
+        logits = self.net.forward(
+            self.ids, length, last_only=True, packed_qkv=self.packed_qkv
+        )
         self.ids.copy_(logits[-1].argmax().view(1))
         stop = torch.isin(self.ids, self.stop_ids).int()
         return torch.cat((stop.new_zeros(3), stop))
@@ -109,7 +135,8 @@ class Engine:
             raise ValueError(
                 f"Sequence needs {end} cache slots; raise capacity above {self.capacity}."
             )
-        return min(self.capacity, -(-end // self.bucket) * self.bucket)
+        b = self.effective_bucket
+        return min(self.capacity, -(-end // b) * b)
 
     def _run(self, key: tuple, body: Callable[[], Tensor]) -> list[int]:
         """Run one pass (replaying its graph if enabled) and return its status on the host."""
@@ -125,7 +152,7 @@ class Engine:
 
     def _graph(self, key: tuple, body: Callable[[], Tensor]) -> tuple:
         """Captured graph for key under the current op backends, capturing on first use."""
-        key = (*key, tuple(sorted(ops.available().items())))
+        key = (*key, self.packed_qkv, tuple(sorted(ops.available().items())))
         if key not in self.captured:
             self.captured[key] = self._capture(body)
         return self.captured[key]
@@ -173,10 +200,29 @@ class Engine:
         return graph, out
 
     def _prefill(self, ids: Tensor, last_only: bool = False) -> Tensor:
-        """Eager prefill with HF's unpacked MLP GEMM shapes (see SinglePass.forward)."""
+        """Eager prefill with HF's unpacked GEMM shapes (see SinglePass.forward).
+
+        K2 runs the prefill when it is on and the rows are one or a multiple of BLOCK
+        (its supported query lengths), over exactly the prompt's cache slots. Otherwise
+        PyTorch SDPA runs over a bucketed length.
+        """
+        if len(ids) > self.capacity:
+            raise ValueError(
+                f"Prompt of {len(ids)} tokens exceeds capacity {self.capacity}; raise capacity."
+            )
         self.net.start.fill_(0)
-        length = self._length(0, len(ids))
-        return self.net.forward(ids, length, last_only, packed=False, stock_attention=True)
+        use_k2 = ops.available()["block_attention"] == "ours" and (
+            len(ids) == 1 or len(ids) % BLOCK == 0
+        )
+        if use_k2:
+            return self.net.forward(
+                ids, len(ids), last_only, packed=False, packed_qkv=False, stock_attention=False
+            )
+        b = 256 if self.bucket is None else (self.capacity if self.bucket <= 0 else self.bucket)
+        length = min(self.capacity, -(-len(ids) // b) * b)
+        return self.net.forward(
+            ids, length, last_only, packed=False, packed_qkv=False, stock_attention=True
+        )
 
     @torch.inference_mode()
     def generate(self, ids: Tensor, max_new_tokens: int = 64, tau: float = 0.9) -> Tensor:

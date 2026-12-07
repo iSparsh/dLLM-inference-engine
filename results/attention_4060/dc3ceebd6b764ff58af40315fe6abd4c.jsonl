@@ -1,0 +1,1 @@
+{"op": "block_attention", "implementation": "sdpa_nomask+graph", "L": 2048, "backend": "torch", "M": 1, "q_start": 2047, "capacity": 4096, "block_size": 1, "ms": 0.03788800165057182, "bytes": 12589056, "GB_per_s": 332.2702557950823, "run_id": "dc3ceebd6b764ff58af40315fe6abd4c"}
