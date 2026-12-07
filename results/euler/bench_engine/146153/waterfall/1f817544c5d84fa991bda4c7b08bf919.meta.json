@@ -1,0 +1,43 @@
+{
+  "tag": "k1_silu",
+  "repeat": 3,
+  "suite": "gsm8k",
+  "prompts_file": "eval/gsm8k_100.jsonl",
+  "engine": "ours",
+  "model": "dllm",
+  "tau": 0.9,
+  "block_size": 32,
+  "sub_block": 8,
+  "max_new_tokens": 512,
+  "capacity": 1024,
+  "bucket": 256,
+  "graphs": true,
+  "packed_qkv": false,
+  "early_stop": true,
+  "p2": false,
+  "captures": 6,
+  "prefill_attention": "torch",
+  "gpu": "NVIDIA RTX 4000 Ada Generation",
+  "driver": "580.159.04",
+  "clocks": {
+    "sm_mhz": 2310,
+    "mem_mhz": 8551,
+    "power_limit_w": 130.0
+  },
+  "power_profile": null,
+  "ac_online": null,
+  "git_sha": "2005de141c9491fdab96bf8efffa7da734b8bc38",
+  "git_dirty": true,
+  "host": "euler04.engr.wisc.edu",
+  "torch": "2.14.1+cu130",
+  "ops": {
+    "add_rmsnorm": "torch",
+    "rope_kv_write": "torch",
+    "block_attention": "torch",
+    "silu_mul": "ours",
+    "select_commit": "ours",
+    "example_axpy": "torch"
+  },
+  "run_id": "1f817544c5d84fa991bda4c7b08bf919",
+  "slurm_job_id": "146153"
+}
