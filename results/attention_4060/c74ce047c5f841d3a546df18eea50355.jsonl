@@ -1,0 +1,1 @@
+{"op": "block_attention", "implementation": "torch_full_capacity_reference+graph", "L": 512, "backend": "torch", "M": 64, "q_start": 448, "capacity": 4096, "block_size": 32, "ms": 0.3387040048837662, "bytes": 917508, "GB_per_s": 2.708878509762125, "run_id": "c74ce047c5f841d3a546df18eea50355"}
