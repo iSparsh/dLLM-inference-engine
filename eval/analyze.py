@@ -19,6 +19,7 @@ from typing import NamedTuple
 import matplotlib.pyplot as plt
 
 from dllm.hand_grades import final_grade, load_hand_grades
+from dllm.results import gpu_family
 
 Z_FOR_95_PERCENT = 1.959964
 ONE_TOKEN_PER_PASS_TAU = 1.0
@@ -131,9 +132,13 @@ def load_runs(results_folder: Path) -> list[Run]:
     if not runs:
         raise ValueError(f"No runs in {results_folder}.")
     for setting in SETTINGS_EVERY_RUN_SHARES:
-        values = {run.label: getattr(run, setting) for run in runs}
-        if len(set(values.values())) > 1:
-            raise ValueError(f"Every run needs the same {setting}; found {values}.")
+        raw_values = {run.label: getattr(run, setting) for run in runs}
+        compared = {
+            label: (gpu_family(val) if setting == "gpu" else val)
+            for label, val in raw_values.items()
+        }
+        if len(set(compared.values())) > 1:
+            raise ValueError(f"Every run needs the same {setting}; found {raw_values}.")
     repeated = [
         label
         for label, count in Counter(run.label for run in runs).items()
@@ -353,7 +358,7 @@ def compare_engine(reference_path: Path, engine_path: Path) -> None:
     engine_meta = json.loads(engine_path.read_text())
     if reference_meta["engine"] != "reference" or engine_meta["engine"] != "ours":
         raise ValueError("Pass the reference run first and the engine run second.")
-    if reference.gpu != engine.gpu:
+    if gpu_family(reference.gpu) != gpu_family(engine.gpu):
         raise ValueError(f"Runs used different GPUs: {reference.gpu!r} vs {engine.gpu!r}.")
     if (
         reference.model != engine.model

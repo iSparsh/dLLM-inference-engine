@@ -21,7 +21,7 @@ import sys
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
-from dllm.results import check_power
+from dllm.results import check_power, gpu_family
 
 GRID_SPECS = [
     ("dllm_ref_tau1.0", "dllm", "reference", 1.0, False, False),
@@ -171,9 +171,12 @@ def summarize_grid(out_dir: Path) -> list[GridSummary]:
             if len(rows) != len(ref_rows) or (ids and ref_ids and ids != ref_ids):
                 raise ValueError(f"{tag}: repeat prompt slice mismatch")
             for field in ("tau", "max_new_tokens", "capacity", "gpu"):
-                if meta.get(field) != ref_meta.get(field):
+                ref_val, val = ref_meta.get(field), meta.get(field)
+                cmp_ref = gpu_family(ref_val) if field == "gpu" else ref_val
+                cmp_val = gpu_family(val) if field == "gpu" else val
+                if cmp_val != cmp_ref:
                     raise ValueError(
-                        f"{tag}: repeat {field} mismatch ({ref_meta.get(field)!r} vs {meta.get(field)!r})"
+                        f"{tag}: repeat {field} mismatch ({ref_val!r} vs {val!r})"
                     )
         repeat_tok_s: list[float] = []
         repeat_ms: list[float] = []

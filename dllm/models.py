@@ -1,5 +1,7 @@
 """Load public checkpoints using their model-specific chat templates."""
 
+import os
+
 import torch
 from huggingface_hub import snapshot_download
 from transformers import (
@@ -18,9 +20,14 @@ def load(
     if model not in MODEL_IDS:
         raise ValueError("Choose model='dllm' or 'ar'.")
     # Use local snapshot path also for remote-code class resolution in offline jobs.
+    offline = local_only or os.environ.get("HF_HUB_OFFLINE", "").strip().lower() in {
+        "1",
+        "true",
+        "yes",
+    }
     path = snapshot_download(
         MODEL_IDS[model],
-        local_files_only=local_only,
+        local_files_only=offline,
         allow_patterns=["*.json", "*.jinja", "*.py", "*.txt", "*.model", "*.safetensors"],
     )
     kwargs = {"trust_remote_code": model == "dllm", "local_files_only": True}

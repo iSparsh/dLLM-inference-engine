@@ -35,6 +35,13 @@ def git_dirty() -> bool | None:
     return bool(p.stdout.strip()) if p.returncode == 0 else None
 
 
+def gpu_family(gpu: str | None) -> str | None:
+    """Normalize GPU variant names that belong to the same hardware family (e.g. Euler RTX 4000 Ada)."""
+    if gpu and "RTX 4000" in gpu and "Ada" in gpu:
+        return "NVIDIA RTX 4000 Ada"
+    return gpu
+
+
 def _system_env() -> dict[str, str]:
     """Environment without the active virtualenv bin dir so system CLIs find system libs."""
     env = dict(os.environ)

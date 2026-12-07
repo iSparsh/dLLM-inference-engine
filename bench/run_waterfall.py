@@ -22,7 +22,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from dllm.results import ac_online, check_power, power_profile
+from dllm.results import ac_online, check_power, gpu_family, power_profile
 
 # Canonical order of the eight G2 ablation bars: (key, label, bench_generate args).
 WATERFALL_BARS: list[tuple[str, str, list[str]]] = [
@@ -236,9 +236,12 @@ def _validate_group(tag: str, group: list[RunSummary]) -> list[RunSummary]:
         ):
             raise ValueError(f"{tag}: repeat prompt slice mismatch")
         for field in ("tau", "max_new_tokens", "capacity", "gpu"):
-            if getattr(run, field) != getattr(ref, field):
+            ref_val, run_val = getattr(ref, field), getattr(run, field)
+            cmp_ref = gpu_family(ref_val) if field == "gpu" else ref_val
+            cmp_run = gpu_family(run_val) if field == "gpu" else run_val
+            if cmp_ref != cmp_run:
                 raise ValueError(
-                    f"{tag}: repeat {field} mismatch ({getattr(ref, field)!r} vs {getattr(run, field)!r})"
+                    f"{tag}: repeat {field} mismatch ({ref_val!r} vs {run_val!r})"
                 )
     return deduped
 

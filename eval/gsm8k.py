@@ -9,6 +9,7 @@ Our engine: --engine ours, optionally with --ours select_commit,silu_mul (or all
 
 import argparse
 import json
+import random
 import re
 import time
 from collections.abc import Callable
@@ -158,6 +159,30 @@ def generate(run_decoder: Decoder, prompt_ids: Tensor) -> tuple[Tensor, int, flo
     return output_ids[len(prompt_ids) :], passes, ms_total
 
 
+def select_problems(
+    all_problems: list[dict],
+    *,
+    limit: int | None = None,
+    seed: int | None = None,
+    n: int | None = None,
+) -> list[dict]:
+    """Select the full set, a prefix (`limit`), or a sorted seeded random subset (`seed`, `n`)."""
+    if limit is not None and (seed is not None or n is not None):
+        raise ValueError("--limit cannot be combined with --seed or --n")
+    if limit is not None:
+        if limit < 1:
+            raise ValueError("--limit must be at least 1")
+        return all_problems[:limit]
+    if (seed is None) != (n is None):
+        raise ValueError("--seed and --n must be specified together")
+    if seed is not None and n is not None:
+        if n < 1 or n > len(all_problems):
+            raise ValueError(f"--n must be between 1 and {len(all_problems)}")
+        indices = sorted(random.Random(seed).sample(range(len(all_problems)), n))
+        return [all_problems[i] for i in indices]
+    return list(all_problems)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
@@ -194,6 +219,8 @@ def main() -> None:
     )
     parser.add_argument("--max-new-tokens", type=int, default=512)
     parser.add_argument("--limit", type=int, help="run only the first N problems")
+    parser.add_argument("--seed", type=int, default=None, help="random subset seed (with --n)")
+    parser.add_argument("--n", type=int, default=None, help="random subset size (with --seed)")
     extra_commits = parser.add_mutually_exclusive_group()
     extra_commits.add_argument(
         "--stable-guess",
@@ -243,8 +270,16 @@ def main() -> None:
     for name in our_kernels:
         ops.set_backend(name, "ours")
 
-    lines = PROBLEMS.read_text().splitlines()[: args.limit]
-    problems = [json.loads(line) for line in lines]
+    all_problems = [
+        json.loads(line) for line in PROBLEMS.read_text().splitlines() if line.strip()
+    ]
+    try:
+        problems = select_problems(
+            all_problems, limit=args.limit, seed=args.seed, n=args.n
+        )
+    except ValueError as exc:
+        parser.error(str(exc))
+
     model, tokenizer = load(args.model)
     prompts = {
         problem["id"]: gsm8k_prompt_ids(tokenizer, problem["question"], model.device)
@@ -282,6 +317,15 @@ def main() -> None:
     # Untimed warm-up, so the first timed problem does not pay start-up costs.
     generate(run_decoder, prompts[problems[0]["id"]])
 
+    subset_metadata = (
+        {
+            "subset_seed": args.seed,
+            "subset_n": args.n,
+            "problem_ids": [problem["id"] for problem in problems],
+        }
+        if args.seed is not None
+        else {}
+    )
     writer = ResultWriter(
         args.out.name,
         {
@@ -290,6 +334,7 @@ def main() -> None:
             "max_new_tokens": args.max_new_tokens,
             **decoding,
             **engine_metadata,
+            **subset_metadata,
         },
         root=args.out.parent,
     )
