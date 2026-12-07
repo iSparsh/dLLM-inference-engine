@@ -50,6 +50,8 @@ class SinglePass:
         length: int | None = None,
         last_only: bool = False,
         packed: bool = True,
+        *,
+        stock_attention: bool = False,
     ) -> Tensor:
         """Return [M,V] logits, or [1,V] with last_only. Ensure start+M <= length.
 
@@ -61,10 +63,13 @@ class SinglePass:
         algorithm for the packed [M,1536]x[1536,17920] shape than for two N=8960 GEMMs,
         which changes bf16 rounding: on the RTX 4060 the results are bitwise equal for
         M <= 32 but not for M = 64 or 96, so prefill uses the unpacked form for parity.
+
+        stock_attention uses PyTorch SDPA for prefill, which has arbitrary query length.
         """
         base = self.model.model
         k_cache, v_cache = self.k[:, :, :length], self.v[:, :, :length]
         residual = base.embed_tokens(ids)
+        attention = ops.reference.block_attention if stock_attention else ops.block_attention
         x = None
         for i, layer in enumerate(base.layers):
             norm = ops.add_rmsnorm(
@@ -88,7 +93,7 @@ class SinglePass:
                 cos=self.cos,
                 sin=self.sin,
             )
-            att = ops.block_attention(
+            att = attention(
                 q=q,
                 k_cache=k_cache[i],
                 v_cache=v_cache[i],
