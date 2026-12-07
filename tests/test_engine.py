@@ -5,6 +5,7 @@ Run after switching ops to your CUDA backend, e.g.
 DLLM_OURS takes a comma-separated op list, or "all".
 """
 
+import contextlib
 import json
 import os
 from pathlib import Path
@@ -13,7 +14,9 @@ import pytest
 import torch
 
 from dllm import ops
+from dllm.config import BLOCK
 from dllm.engine import Engine
+from dllm.engine.single_pass import SinglePass
 from dllm.prompts import gsm8k_prompt_ids
 from dllm.reference_decode import decode
 
@@ -104,3 +107,85 @@ def test_ar_parity(checkpoint) -> None:
         ulp = 2.0 ** (torch.floor(torch.log2(top.float().abs())) - 7)
         for token in (got[at], expected[at]):
             assert top - logits[token] <= ulp, f"not a near-tie at {at}: {question!r}"
+
+
+@contextlib.contextmanager
+def backends_set(names: list[str]):
+    """Switch the named ops to the CUDA backend, restoring the previous backends after."""
+    saved = ops.available()
+    for name in names:
+        ops.set_backend(name, "ours")
+    try:
+        yield
+    finally:
+        for name, backend in saved.items():
+            ops.set_backend(name, backend)
+
+
+def graph_and_eager(model, mode: str, run, **kwargs) -> tuple:
+    """Run the same generation on a graph engine and an eager one; return both."""
+    graph = Engine(model, mode, capacity=1024, **kwargs)
+    eager = Engine(model, mode, capacity=1024, graphs=False, **kwargs)
+    return graph, run(graph), eager, run(eager)
+
+
+@pytest.mark.slow
+def test_k2_drops_buckets_and_graph_matches_eager(checkpoint) -> None:
+    """With K2 on there is one graph per pass kind however far the cache grows."""
+    model, tok = checkpoint
+    ids = prompt(tok, "gsm0", model.device)
+    with backends_set(["block_attention"]):
+        graph, got_graph, eager, got_eager = graph_and_eager(
+            model, "dllm", lambda e: e.generate(ids, 256, 0.9)
+        )
+        assert graph.effective_bucket == 1024
+        assert graph.stats.captures == 2  # one denoise graph and one commit graph
+    assert torch.equal(got_graph, got_eager)
+    assert graph.stats.passes == eager.stats.passes
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize("checkpoint", ["ar"], indirect=True)
+def test_k2_ar_drops_buckets_and_graph_matches_eager(checkpoint) -> None:
+    model, tok = checkpoint
+    ids = gsm8k_prompt_ids(tok, QUESTIONS[0], model.device)
+    with backends_set(["block_attention"]):
+        graph, got_graph, eager, got_eager = graph_and_eager(
+            model, "ar", lambda e: e.ar_generate(ids, 128)
+        )
+        assert graph.effective_bucket == 1024
+        assert graph.stats.captures == 1
+    assert torch.equal(got_graph, got_eager)
+
+
+@pytest.mark.slow
+def test_all_five_ops_graph_matches_eager(checkpoint) -> None:
+    model, tok = checkpoint
+    ids = prompt(tok, "gsm0", model.device)
+    five = ["add_rmsnorm", "rope_kv_write", "block_attention", "silu_mul", "select_commit"]
+    with backends_set(five):
+        graph, got_graph, eager, got_eager = graph_and_eager(
+            model, "dllm", lambda e: e.generate(ids, 128, 0.9), packed_qkv=True
+        )
+        assert graph.stats.captures == 2
+    assert torch.equal(got_graph, got_eager)
+    assert graph.stats.passes == eager.stats.passes
+
+
+@pytest.mark.slow
+def test_packed_qkv_single_pass_and_graph_parity(checkpoint) -> None:
+    model, tok = checkpoint
+    ids = prompt(tok, "gsm0", model.device)
+    graph, got_graph, eager, got_eager = graph_and_eager(
+        model, "dllm", lambda e: e.generate(ids, 128, 0.9), packed_qkv=True
+    )
+    assert torch.equal(got_graph, got_eager)
+    assert graph.stats.passes == eager.stats.passes
+
+    net = SinglePass(model, capacity=64, block_size=BLOCK)
+    block = ids[:BLOCK]
+    net.start.fill_(0)
+    separate = net.forward(block, 64, stock_attention=True)
+    net.start.fill_(0)
+    packed = net.forward(block, 64, stock_attention=True, packed_qkv=True)
+    assert (separate.float() - packed.float()).abs().max() <= 0.05
