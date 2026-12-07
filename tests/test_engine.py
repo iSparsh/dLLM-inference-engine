@@ -210,12 +210,13 @@ def test_packed_qkv_single_pass_and_graph_parity(checkpoint) -> None:
 
     net = SinglePass(model, capacity=64, block_size=BLOCK, packed_qkv=True)
     try:
-        block = ids[:BLOCK]
-        net.start.fill_(0)
-        separate = net.forward(block, 64, stock_attention=True)
-        net.start.fill_(0)
-        packed = net.forward(block, 64, stock_attention=True, packed_qkv=True)
-        assert (separate.float() - packed.float()).abs().max() <= 0.05
+        with torch.inference_mode():
+            block = ids[:BLOCK]
+            net.start.fill_(0)
+            separate = net.forward(block, 64, stock_attention=True)
+            net.start.fill_(0)
+            packed = net.forward(block, 64, stock_attention=True, packed_qkv=True)
+            assert (separate.float() - packed.float()).abs().max() <= 0.05
     finally:
         del net
         gc.collect()
