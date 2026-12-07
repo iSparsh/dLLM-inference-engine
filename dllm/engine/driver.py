@@ -47,6 +47,8 @@ class Stats:
     denoise: int = 0
     commit: int = 0
     captures: int = 0
+    p2_attempts: int = 0
+    p2_hits: int = 0
 
 
 class Engine:
@@ -61,11 +63,16 @@ class Engine:
         bucket: int | None = None,
         graphs: bool = True,
         packed_qkv: bool = False,
+        early_stop: bool = True,
+        p2: bool = False,
     ) -> None:
         if mode not in ("dllm", "ar"):
             raise ValueError("Choose mode='dllm' or 'ar'.")
+        if p2 and mode != "dllm":
+            raise ValueError("p2 is supported only in mode='dllm'.")
         self.mode, self.capacity, self.bucket = mode, capacity, bucket
-        self.packed_qkv = packed_qkv
+        self.packed_qkv, self.early_stop, self.p2 = packed_qkv, early_stop, p2
+        self.p2_packed = True
         self.net = SinglePass(
             model, capacity, BLOCK if mode == "dllm" else 1, packed_qkv=packed_qkv
         )
@@ -74,6 +81,9 @@ class Engine:
         long = dict(device=device, dtype=torch.long)
         # Static inputs the captured passes read; the host only ever copies into them.
         self.ids = torch.full((BLOCK if mode == "dllm" else 1,), MASK, **long)
+        self.ids64 = torch.full((2 * BLOCK,), MASK, **long) if mode == "dllm" else None
+        self.guess = torch.zeros(1, **long) if mode == "dllm" else None
+        self.one = torch.ones(1, **long) if mode == "dllm" else None
         self.window = torch.zeros(2, device=device, dtype=torch.int32)
         self.windows = torch.tensor(
             [[lo, lo + SUB_BLOCK] for lo in range(0, BLOCK, SUB_BLOCK)],
@@ -88,7 +98,7 @@ class Engine:
             eos = model.generation_config.eos_token_id
             stops = [eos] if isinstance(eos, int) else list(eos)
         self.stop_ids = torch.tensor(stops, **long)
-        self.host = torch.zeros(4, dtype=torch.int32, pin_memory=self.graphs)
+        self.host = torch.zeros(6, dtype=torch.int32, pin_memory=self.graphs)
         self.pool = torch.cuda.graph_pool_handle() if self.graphs else None
         self.captured: dict[tuple, tuple[torch.cuda.CUDAGraph, Tensor]] = {}
         self.stats = Stats()
@@ -112,6 +122,8 @@ class Engine:
     def _denoise(self, length: int, tau: float) -> Tensor:
         logits = self.net.forward(self.ids, length, packed_qkv=self.packed_qkv)
         stats = ops.select_commit(logits, self.ids, self.window, tau, MASK)
+        if self.p2:
+            self.guess.copy_(logits[-1].argmax().view(1))
         stop = eos_ready(self.ids, self.gen_start, MASK, self.stop_ids)
         return torch.cat((stats, stop.int()))
 
@@ -120,6 +132,24 @@ class Engine:
         self.seed.copy_(logits[-1].argmax().view(1))
         stop = (self.seed == EOS).int()
         return torch.cat((stop.new_zeros(3), stop))
+
+    def _commit_denoise(self, length: int, tau: float) -> Tensor:
+        """Commit self.ids and speculatively denoise window 0 of the next block with self.guess."""
+        self.ids64[:BLOCK].copy_(self.ids)
+        self.ids64[BLOCK:].fill_(MASK)
+        self.ids64[BLOCK : BLOCK + 1].copy_(self.guess)
+        logits = self.net.forward(
+            self.ids64, length, packed=self.p2_packed, packed_qkv=self.packed_qkv
+        )
+        self.seed.copy_(logits[BLOCK - 1].argmax().view(1))
+        commit_stop = (self.seed == EOS).int()
+        hit = (self.seed == self.guess).int()
+        next_ids = self.ids64[BLOCK:]
+        stats = ops.select_commit(
+            logits[BLOCK:], next_ids, self.windows[0], tau, MASK
+        )
+        next_stop = eos_ready(next_ids, self.one, MASK, self.stop_ids).int()
+        return torch.cat((stats, next_stop, commit_stop, hit))
 
     def _ar_step(self, length: int) -> Tensor:
         logits = self.net.forward(
@@ -145,14 +175,21 @@ class Engine:
         else:
             graph, out = self._graph(key, body)
             graph.replay()
-        self.host.copy_(out, non_blocking=self.graphs)
+        dst = self.host[: out.numel()]
+        dst.copy_(out, non_blocking=self.graphs)
         if self.graphs:
             torch.cuda.current_stream().synchronize()
-        return self.host.tolist()
+        return dst.tolist()
 
     def _graph(self, key: tuple, body: Callable[[], Tensor]) -> tuple:
         """Captured graph for key under the current op backends, capturing on first use."""
-        key = (*key, self.packed_qkv, tuple(sorted(ops.available().items())))
+        key = (
+            *key,
+            self.packed_qkv,
+            self.p2,
+            self.p2_packed,
+            tuple(sorted(ops.available().items())),
+        )
         if key not in self.captured:
             self.captured[key] = self._capture(body)
         return self.captured[key]
@@ -172,11 +209,24 @@ class Engine:
         for length in lengths:
             self.net.start.fill_(length - rows)
             if self.mode == "ar":
-                self._graph(("ar", length), lambda: self._ar_step(length))
+                self._graph(("ar", length), lambda length=length: self._ar_step(length))
                 continue
             self.window.zero_()
-            self._graph(("denoise", length, tau), lambda: self._denoise(length, tau))
-            self._graph(("commit", length), lambda: self._commit(length))
+            self._graph(
+                ("denoise", length, tau),
+                lambda length=length: self._denoise(length, tau),
+            )
+            self._graph(("commit", length), lambda length=length: self._commit(length))
+        if self.mode == "dllm" and self.p2 and total >= 2 * BLOCK and self.capacity >= 2 * BLOCK:
+            p2_lengths = sorted(
+                {self._length(q, 2 * BLOCK) for q in range(total - 2 * BLOCK + 1)}
+            )
+            for length in p2_lengths:
+                self.net.start.fill_(length - 2 * BLOCK)
+                self._graph(
+                    ("p2", length, tau),
+                    lambda length=length: self._commit_denoise(length, tau),
+                )
 
     def _capture(self, body: Callable[[], Tensor]) -> tuple:
         """Warm up and capture body without changing the visible state.
@@ -185,17 +235,22 @@ class Engine:
         Their cache writes go to the pass's own slots and the replay rewrites them.
         """
         saved = self.ids.clone()
+        saved_guess = self.guess.clone() if self.guess is not None else None
         side = torch.cuda.Stream()
         side.wait_stream(torch.cuda.current_stream())
         with torch.cuda.stream(side):
             for _ in range(2):
                 body()
                 self.ids.copy_(saved)
+                if saved_guess is not None:
+                    self.guess.copy_(saved_guess)
         torch.cuda.current_stream().wait_stream(side)
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph, pool=self.pool):
             out = body()
         self.ids.copy_(saved)
+        if saved_guess is not None:
+            self.guess.copy_(saved_guess)
         self.stats.captures += 1
         return graph, out
 
@@ -243,38 +298,76 @@ class Engine:
                 seq[size] = logits[-1].argmax()
                 stopped = int(seq[size]) == EOS
                 size += 1
-        for _ in range(max_new_tokens // BLOCK):
+        n_blocks = max_new_tokens // BLOCK
+        p2_primed = False
+        p2_window0_done = False
+        for block_idx in range(n_blocks):
             if stopped:
                 break
             start = size
             size += BLOCK - start % BLOCK
             first = size - BLOCK  # block-aligned start of this block in seq
             filled = start - first  # prompt tail or seed tokens ahead of the MASKs
-            self.ids.copy_(seq[first:size])
+            if p2_primed:
+                self.ids.copy_(self.ids64[BLOCK:])
+                start_window = 1 if p2_window0_done else 0
+                p2_primed = False
+                p2_window0_done = False
+            else:
+                self.ids.copy_(seq[first:size])
+                start_window = 0
             self.gen_start.fill_(filled)
             self.net.start.fill_(cached)
             length = self._length(cached, BLOCK)
-            for w, lo in enumerate(range(0, BLOCK, SUB_BLOCK)):
+            for w in range(start_window, BLOCK // SUB_BLOCK):
+                lo = w * SUB_BLOCK
                 if lo + SUB_BLOCK <= filled:
                     continue  # no MASK in this window
                 self.window.copy_(self.windows[w])
                 while True:
-                    _, window_done, _, stopped = self._run(
+                    _, window_done, _, win_stopped = self._run(
                         ("denoise", length, tau), lambda: self._denoise(length, tau)
                     )
                     self.stats.denoise += 1
-                    if stopped or window_done:
+                    stopped = stopped or bool(win_stopped)
+                    if (self.early_stop and stopped) or window_done:
                         break
-                if stopped:
+                if self.early_stop and stopped:
                     break
             seq[first:size] = self.ids
-            if stopped:
+            if self.early_stop and stopped:
                 break
-            *_, stopped = self._run(("commit", length), lambda: self._commit(length))
-            self.stats.commit += 1
-            seq[size] = self.seed[0]
-            size += 1
-            cached += BLOCK
+            has_next_block = (block_idx + 1 < n_blocks) and not stopped
+            if self.p2 and has_next_block and cached + 2 * BLOCK <= self.capacity:
+                length2 = self._length(cached, 2 * BLOCK)
+                _, w0_done, _, next_stop, commit_stop, hit = self._run(
+                    ("p2", length2, tau), lambda: self._commit_denoise(length2, tau)
+                )
+                self.stats.p2_attempts += 1
+                self.stats.commit += 1
+                seq[size] = self.seed[0]
+                size += 1
+                cached += BLOCK
+                if commit_stop:
+                    stopped = True
+                    break
+                if hit:
+                    self.stats.p2_hits += 1
+                    if self.early_stop and next_stop:
+                        next_end = size + (BLOCK - size % BLOCK)
+                        seq[next_end - BLOCK : next_end] = self.ids64[BLOCK:]
+                        size = next_end
+                        stopped = True
+                        break
+                    p2_primed = True
+                    p2_window0_done = bool(w0_done)
+            else:
+                *_, commit_stop = self._run(("commit", length), lambda: self._commit(length))
+                self.stats.commit += 1
+                seq[size] = self.seed[0]
+                size += 1
+                cached += BLOCK
+                stopped = stopped or bool(commit_stop)
         self.stats.passes = self.stats.denoise + self.stats.commit
         out = seq[:size]
         hits = (out[n:] == EOS).nonzero()

@@ -132,7 +132,8 @@ Verified against `model.generate()` (batch size 1, `block_size=32`, `small_block
 - **Blocks** are aligned to absolute positions that are multiples of 32.
 - **Denoise passes** run all 32 block slots without advancing the committed cache (the committed prefix is read-only; the block's own cache slots are scratch that each pass overwrites), then `select_commit` on the active window. Windows advance left to right, 8 slots each.
 - **Commit pass** when the block has no MASK left: run the 32 final tokens again, writing their K/V into the cache, and append the plain argmax of the last row as the next block's first token.
-- **Stop:** once a generated stop token (151645) is committed and no MASK precedes it in the generated text, stop without the commit pass. The output includes that EOS and drops everything after it.
+- **Stop (P1):** once a generated stop token (151645) is committed and no MASK precedes it in the generated text, stop without running remaining windows or the commit pass (`early_stop=True`, the default; `--no-p1` disables this to finish the block and commit as a baseline). The output includes that EOS and drops everything after it.
+- **P2 (fused commit + next-block denoise, `p2=True` / `--p2`):** when continuing to another block (`cached + 64 <= capacity`), fuse the current block's 32-row commit pass with window 0 (`[0, 8)`) of the next block using the raw argmax of the final denoise pass's last logits row as `t0_guess` (`M = 64`). Block `b` never sees slots `[cached + 32, cached + 64)`, so its K/V commit and `t0_actual` are identical on hit and miss; misses overwrite the speculative slots cleanly on the next block's window 0.
 - **Budget:** the reference runs `⌊max_new_tokens/32⌋` blocks, so it can return slightly more or fewer tokens than asked. Always report the actual generated length.
 
 ## 4. Saved real tensors ("golden" files)
@@ -177,10 +178,10 @@ Every timed or graded run appends JSON lines to `results/<experiment>/<run_id>.j
  "power_profile": "performance" | null, "ac_online": true | false | null,
  "engine": "reference" | "ours" | "llamacpp" | "hf", "model": "dllm" | "ar",
  "tau": 0.9, "block_size": 32, "sub_block": 8, "ops": {"block_attention": "ours", ...}}
-// one row per prompt
+ // one row per prompt (dLLM engine runs may add p2_attempts and p2_hits)
 {"run_id": "...", "prompt_id": "gsm8k-0042", "prompt_tokens": 112, "gen_tokens": 231,
  "passes": 131, "ms_total": 2010.4, "ms_per_pass": 15.3, "tok_per_s": 114.9,
- "pred": "18", "gold": "18", "correct": true}
+ "p2_attempts": 5, "p2_hits": 5, "pred": "18", "gold": "18", "correct": true}
 ```
 
 Tokens are counted up to and including the first stop token, for both models. Charts read only these files. `power_limit_w` may be `null` when the driver doesn't report it. `power_profile` (from `powerprofilesctl get`) and `ac_online` (any mains supply in `/sys/class/power_supply` reporting online) are `null` when the system does not expose them, so check them alongside `clocks` before comparing laptop runs.

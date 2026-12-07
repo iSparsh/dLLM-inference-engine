@@ -104,6 +104,8 @@ def engine_decoder(
     longest_prompt: int,
     bucket: int | None = None,
     packed_qkv: bool = False,
+    early_stop: bool = True,
+    p2: bool = False,
 ) -> tuple[Decoder, dict]:
     """The decoder, which returns output ids with the prompt and passes after prefill as
     the engine counts them, and the engine settings to record with the results."""
@@ -111,7 +113,13 @@ def engine_decoder(
 
     longest_sequence = longest_prompt + max_new_tokens + BLOCK
     engine = Engine(
-        model, model_name, capacity=longest_sequence, bucket=bucket, packed_qkv=packed_qkv
+        model,
+        model_name,
+        capacity=longest_sequence,
+        bucket=bucket,
+        packed_qkv=packed_qkv,
+        early_stop=early_stop,
+        p2=p2,
     )
     engine.prepare(longest_sequence, tau)
 
@@ -122,12 +130,19 @@ def engine_decoder(
             output_ids = engine.ar_generate(prompt_ids, max_new_tokens)
         return output_ids, engine.stats.passes
 
+    if model_name == "dllm":
+        run.last_stats = lambda: {
+            "p2_attempts": engine.stats.p2_attempts,
+            "p2_hits": engine.stats.p2_hits,
+        }
     engine_metadata = {
         "capacity": engine.capacity,
         "bucket": engine.effective_bucket,
         "graphs": engine.graphs,
         "captures": engine.stats.captures,
         "packed_qkv": engine.packed_qkv,
+        "early_stop": engine.early_stop if model_name == "dllm" else None,
+        "p2": engine.p2 if model_name == "dllm" else False,
         "prefill_attention": engine.prefill_attention,
     }
     return run, engine_metadata
@@ -167,6 +182,16 @@ def main() -> None:
         action="store_true",
         help="Engine: pack Q/K/V weights into one linear call during decode",
     )
+    parser.add_argument(
+        "--no-p1",
+        action="store_true",
+        help="Engine: disable P1 early stop on EOS (finish the current block and commit)",
+    )
+    parser.add_argument(
+        "--p2",
+        action="store_true",
+        help="Engine: fuse each commit pass with the next block's window-0 denoise pass",
+    )
     parser.add_argument("--max-new-tokens", type=int, default=512)
     parser.add_argument("--limit", type=int, help="run only the first N problems")
     extra_commits = parser.add_mutually_exclusive_group()
@@ -191,6 +216,8 @@ def main() -> None:
         parser.error("--limit must be at least 1")
     if args.model == "ar" and rule is not None:
         parser.error("--stable-guess and --look-ahead apply to the dLLM only")
+    if (args.no_p1 or args.p2) and (args.model != "dllm" or args.engine != "ours"):
+        parser.error("--no-p1 and --p2 apply to --model dllm --engine ours only")
     if args.model == "dllm" and args.max_new_tokens < BLOCK:
         parser.error(
             f"--max-new-tokens must be at least {BLOCK}: the dLLM generates whole blocks"
@@ -242,6 +269,8 @@ def main() -> None:
             longest_prompt,
             bucket=args.bucket,
             packed_qkv=args.packed_qkv,
+            early_stop=not args.no_p1,
+            p2=args.p2,
         )
     else:
         run_decoder = reference_decoder(
@@ -271,6 +300,7 @@ def main() -> None:
         predicted = extract_answer(text)
         correct = is_correct(predicted, problem["answer"])
         correct_count += correct
+        extra_stats = run_decoder.last_stats() if hasattr(run_decoder, "last_stats") else {}
         writer.write(
             {
                 "prompt_id": problem["id"],
@@ -280,6 +310,7 @@ def main() -> None:
                 "ms_total": ms_total,
                 "ms_per_pass": ms_total / passes if passes else None,
                 "tok_per_s": 1000 * len(generated_ids) / ms_total,
+                **extra_stats,
                 "pred": predicted,
                 "gold": problem["answer"],
                 "correct": correct,

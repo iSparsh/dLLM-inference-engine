@@ -55,6 +55,16 @@ def main() -> None:
         action="store_true",
         help="Pack Q/K/V weights into one linear call during decode",
     )
+    p.add_argument(
+        "--no-p1",
+        action="store_true",
+        help="Disable P1 early stop on EOS (finish the current block and commit)",
+    )
+    p.add_argument(
+        "--p2",
+        action="store_true",
+        help="Enable P2 64-row fused commit and next-block window-0 denoise pass",
+    )
     p.add_argument("--tag", default="", help="Optional experiment tag stored in metadata")
     p.add_argument(
         "--repeat", type=int, default=None, help="Optional repeat index stored in metadata"
@@ -62,6 +72,10 @@ def main() -> None:
     p.add_argument("--ours", default="", help="ops to run on the CUDA backend: comma list or 'all'")
     p.add_argument("--out-dir", default="engine", help="experiment folder under results/")
     a = p.parse_args()
+    if (a.no_p1 or a.p2) and a.model != "dllm":
+        p.error("--no-p1 and --p2 apply to --model dllm only")
+    if (a.no_p1 or a.p2) and a.engine != "ours":
+        p.error("--no-p1 and --p2 apply to --engine ours only")
     names = list(ops.available()) if a.ours == "all" else filter(None, a.ours.split(","))
     for name in names:
         ops.set_backend(name, "ours")
@@ -99,7 +113,13 @@ def main() -> None:
             return model.generate(ids[None], **kw, **extra)[0], calls
     else:
         engine = Engine(
-            model, a.model, capacity=a.capacity, bucket=a.bucket, packed_qkv=a.packed_qkv
+            model,
+            a.model,
+            capacity=a.capacity,
+            bucket=a.bucket,
+            packed_qkv=a.packed_qkv,
+            early_stop=not a.no_p1,
+            p2=a.p2,
         )
         engine.prepare(max(len(i) for i in prompts) + a.max_new_tokens + BLOCK, a.tau)
 
@@ -129,6 +149,8 @@ def main() -> None:
             "bucket": engine.effective_bucket if ours else None,
             "graphs": ours,
             "packed_qkv": a.packed_qkv if ours else False,
+            "early_stop": (not a.no_p1) if (ours and a.model == "dllm") else None,
+            "p2": a.p2 if (ours and a.model == "dllm") else False,
             "captures": engine.stats.captures if ours else None,
             "prefill_attention": engine.prefill_attention if ours else None,
         },
@@ -150,6 +172,15 @@ def main() -> None:
             "ms_per_pass": round(ms / passes, 3),
             "tok_per_s": round(gen * 1000 / ms, 2),
         }
+        if ours and a.model == "dllm":
+            row.update(
+                {
+                    "denoise": engine.stats.denoise,
+                    "commit": engine.stats.commit,
+                    "p2_attempts": engine.stats.p2_attempts,
+                    "p2_hits": engine.stats.p2_hits,
+                }
+            )
         writer.write(row)
         total_ms += ms
         total_tokens += gen
