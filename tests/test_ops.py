@@ -167,3 +167,13 @@ def test_select_commit_rounded_tie(empty: bool) -> None:
     tokens = args["tokens"].clone()
     expected = reference.select_commit(**{**args, "tokens": tokens})
     compare("select_commit", args, {"out": expected, "tokens": tokens})
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_select_commit_cross_chunk_tie():
+    args = random_case("select_commit", 32, 0, 32, 32)
+    args["logits"].fill_(-100)
+    args["logits"][:, 4095] = 0
+    args["logits"][:, 4096] = 0.001
+    tokens = args["tokens"].clone()
+    expected = reference.select_commit(**{**args, "tokens": tokens})
+    compare("select_commit", args, {"out": expected, "tokens": tokens})

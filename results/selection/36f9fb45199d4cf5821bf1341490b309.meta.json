@@ -1,0 +1,27 @@
+{
+  "engine": "ours",
+  "model": "ar",
+  "tau": 0.9,
+  "block_size": 1,
+  "sub_block": 8,
+  "gpu": "NVIDIA GeForce RTX 3090",
+  "driver": "610.88",
+  "clocks": {
+    "sm_mhz": 1740,
+    "mem_mhz": 9501,
+    "power_limit_w": 350.0
+  },
+  "git_sha": "3994c257278cffa3eefd1242bd79843c569ed984",
+  "host": "Sakib-PC",
+  "torch": "2.14.1+cu130",
+  "ops": {
+    "add_rmsnorm": "ours",
+    "rope_kv_write": "torch",
+    "block_attention": "torch",
+    "silu_mul": "torch",
+    "select_commit": "torch",
+    "example_axpy": "torch"
+  },
+  "run_id": "36f9fb45199d4cf5821bf1341490b309",
+  "slurm_job_id": null
+}

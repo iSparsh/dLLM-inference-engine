@@ -1,51 +1,62 @@
-// M1 correctness-first implementation. ATen's CUDA softmax/max preserve the
-// exact bf16 reference behavior; a custom CUDA kernel performs GPU-only commit.
-// M2 can replace the full softmax with a windowed parallel reduction.
 #include "checks.h"
-#include <ATen/ATen.h>
 #include <c10/cuda/CUDAGuard.h>
 #include <c10/cuda/CUDAStream.h>
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
-#include <tuple>
-
 namespace {
-__global__ void commit_kernel(const __nv_bfloat16* confidence,
-                              const int64_t* guess, int64_t* tokens,
-                              const int32_t* window, int32_t* stats,
-                              __nv_bfloat16 tau, int64_t mask_id) {
-  // Single-thread decision is intentionally simple for M1; all data stay on GPU.
-  if (blockIdx.x || threadIdx.x) return;
-  int start = window[0], end = window[1];
-  float best = -INFINITY;
-  int forced = -1;
-  for (int i = 0; i < 32; ++i) {
-    if (i >= start && i < end && tokens[i] == mask_id) {
-      int row = i ? i - 1 : 0;
-      float p = __bfloat162float(confidence[row]);
-      if (p > best) { best = p; forced = i; }
-    }
-  }
-  int count = 0;
-  for (int i = 0; i < 32; ++i) {
-    if (i >= start && i < end && tokens[i] == mask_id) {
-      int row = i ? i - 1 : 0;
-      if (__bfloat162float(confidence[row]) > __bfloat162float(tau) || i == forced) {
-        tokens[i] = guess[row];
-        ++count;
-      }
-    }
-  }
-  bool window_done = true, block_done = true;
-  for (int i = 0; i < 32; ++i) {
-    if (tokens[i] == mask_id) {
-      block_done = false;
-      if (i >= start && i < end) window_done = false;
-    }
-  }
-  stats[0] = count;
-  stats[1] = window_done;
-  stats[2] = block_done;
+constexpr int V=151936, C=4096, N=38;
+__device__ float rounded(float x) { return __bfloat162float(__float2bfloat16_rn(x)); }
+__device__ float reduce(float v, bool maximum) {
+  __shared__ float a[8];
+  int lane=threadIdx.x%32, warp=threadIdx.x/32;
+  for(int d=16;d;d/=2) { float b=__shfl_down_sync(0xffffffff,v,d); v=maximum?fmaxf(v,b):v+b; }
+  if(!lane) a[warp]=v;
+  __syncthreads();
+  if(!warp) { v=lane<8?a[lane]:(maximum?-INFINITY:0.f); for(int d=16;d;d/=2) {float b=__shfl_down_sync(0xffffffff,v,d); v=maximum?fmaxf(v,b):v+b;} if(!lane) a[0]=v; }
+  __syncthreads(); float result=a[0]; __syncthreads(); return result;
+}
+__global__ void partial_kernel(const __nv_bfloat16* l,int64_t stride,const int* w,float* p) {
+  int slot=w[0]+blockIdx.y, chunk=blockIdx.x, t=threadIdx.x;
+  int o=(blockIdx.y*N+chunk)*2;
+  if(slot>=w[1] || slot>=32) {if(!t){p[o]=-INFINITY;p[o+1]=0;} return;}
+  l+=int64_t(max(slot-1,0))*stride;
+  float values[16], m=-INFINITY;
+  #pragma unroll
+  for(int j=0;j<16;j++){int i=chunk*C+t+j*256; values[j]=i<V?__bfloat162float(l[i]):-INFINITY; m=fmaxf(m,values[j]);}
+  m=reduce(m,true); float sum=0;
+  #pragma unroll
+  for(int j=0;j<16;j++) sum+=isfinite(m)?expf(values[j]-m):0.f;
+  sum=reduce(sum,false); if(!t){p[o]=m;p[o+1]=sum;}
+}
+__global__ void merge_kernel(const float* p,float* r){
+  int row=blockIdx.x,t=threadIdx.x; p+=row*N*2;
+  float m=-INFINITY; for(int j=t;j<N;j+=32)m=fmaxf(m,p[2*j]);
+  for(int d=16;d;d/=2)m=fmaxf(m,__shfl_xor_sync(0xffffffff,m,d));
+  float s=0; if(isfinite(m)) for(int j=t;j<N;j+=32)s+=p[2*j+1]*expf(p[2*j]-m);
+  for(int d=16;d;d/=2)s+=__shfl_xor_sync(0xffffffff,s,d);
+  if(!t){r[2*row]=m;r[2*row+1]=s;}
+}
+__global__ void candidate_kernel(const __nv_bfloat16* l,int64_t stride,const int* w,const float* r,const float* p,int* g){
+  int row=blockIdx.y, chunk=blockIdx.x,t=threadIdx.x,slot=w[0]+row,o=row*N+chunk;
+  float m=r[2*row],s=r[2*row+1];
+  // Skip a chunk only if even its maximum rounds below the global maximum.
+  if(slot>=w[1] || slot>=32 || rounded(expf(p[2*o]-m)/s)<rounded(1.f/s)){if(!t)g[o]=V;return;}
+  l+=int64_t(max(slot-1,0))*stride; int best=V;
+  for(int i=chunk*C+t;i<min(V,(chunk+1)*C);i+=256) if(rounded(expf(__bfloat162float(l[i])-m)/s)==rounded(1.f/s)) best=min(best,i);
+  // Integer indices are exactly representable as float; max of negatives is min.
+  float b=reduce(-float(best),true); if(!t)g[o]=int(-b);
+}
+__global__ void commit_kernel(const float* r,const int* g,int64_t* tokens,const int* w,int* stats,float tau,int64_t mask){
+  int i=threadIdx.x, k=i-w[0]; bool active=i>=w[0]&&i<w[1], eligible=active&&tokens[i]==mask;
+  float p=eligible?rounded(1.f/r[2*k+1]):-INFINITY, best=p;
+  for(int d=16;d;d/=2)best=fmaxf(best,__shfl_xor_sync(0xffffffff,best,d));
+  unsigned ties=__ballot_sync(0xffffffff,eligible&&p==best);
+  bool selected=eligible&&(p>tau||i==__ffs(ties)-1);
+  if(selected){int guess=V;for(int j=0;j<N;j++)guess=min(guess,g[k*N+j]);tokens[i]=guess;}
+  unsigned count=__ballot_sync(0xffffffff,selected);
+  bool masked=tokens[i]==mask;
+  unsigned wm=__ballot_sync(0xffffffff,masked&&active),bm=__ballot_sync(0xffffffff,masked);
+  if(!i){stats[0]=__popc(count);stats[1]=!wm;stats[2]=!bm;}
 }
 at::Tensor select_commit(at::Tensor logits, at::Tensor tokens,
                          at::Tensor window, double tau, int64_t mask_id) {
@@ -53,18 +64,16 @@ at::Tensor select_commit(at::Tensor logits, at::Tensor tokens,
   check(tokens, logits.device(), at::kLong, {32}, "tokens");
   check(window, logits.device(), at::kInt, {2}, "window");
   c10::cuda::CUDAGuard guard(logits.device());
-  // Softmax in the logits dtype: ATen computes fp32 internally and rounds
-  // every probability to bf16 before its max/tie-breaking reduction.
-  auto probs = at::softmax(logits, -1, c10::nullopt);
-  auto result = probs.max(-1);
-  auto confidence = std::get<0>(result).contiguous();
-  auto guess = std::get<1>(result).contiguous();
+  auto partial = at::empty({8, 38, 2}, logits.options().dtype(at::kFloat));
+  auto rows = at::empty({8, 2}, logits.options().dtype(at::kFloat));
+  auto guesses = at::empty({8, 38}, window.options());
   auto stats = at::empty({3}, window.options());
-  commit_kernel<<<1, 1, 0, c10::cuda::getCurrentCUDAStream()>>>(
-      reinterpret_cast<const __nv_bfloat16*>(confidence.data_ptr<at::BFloat16>()),
-      guess.data_ptr<int64_t>(), tokens.data_ptr<int64_t>(),
-      window.data_ptr<int32_t>(), stats.data_ptr<int32_t>(),
-      __float2bfloat16_rn((float)tau), mask_id);
+  auto stream = c10::cuda::getCurrentCUDAStream();
+  auto l = reinterpret_cast<const __nv_bfloat16*>(logits.data_ptr<at::BFloat16>());
+  partial_kernel<<<dim3(38,8),256,0,stream>>>(l, logits.stride(0), window.data_ptr<int32_t>(), partial.data_ptr<float>());
+  merge_kernel<<<8,32,0,stream>>>(partial.data_ptr<float>(), rows.data_ptr<float>());
+  candidate_kernel<<<dim3(38,8),256,0,stream>>>(l, logits.stride(0), window.data_ptr<int32_t>(), rows.data_ptr<float>(), partial.data_ptr<float>(), guesses.data_ptr<int32_t>());
+  commit_kernel<<<1,32,0,stream>>>(rows.data_ptr<float>(), guesses.data_ptr<int32_t>(), tokens.data_ptr<int64_t>(), window.data_ptr<int32_t>(), stats.data_ptr<int32_t>(), __bfloat162float(__float2bfloat16_rn((float)tau)), mask_id);
   C10_CUDA_KERNEL_LAUNCH_CHECK();
   return stats;
 }
