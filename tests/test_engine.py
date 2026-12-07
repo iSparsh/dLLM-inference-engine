@@ -460,3 +460,19 @@ def test_p2_stock_parity(checkpoint) -> None:
         if got[-1].item() == EOS:
             assert EOS not in got[len(ids) : -1].tolist()
         assert len(got) <= len(expected) + BLOCK
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize("checkpoint", ["ar"], indirect=True)
+def test_ar_all_ops_packed_qkv_graph_matches_eager(checkpoint) -> None:
+    """Final AR engine mix (all 5 ops + packed QKV) captures one graph and matches eager."""
+    model, tok = checkpoint
+    ids = gsm8k_prompt_ids(tok, QUESTIONS[0], model.device)
+    with backends_set(FIVE_OPS):
+        graph, got_graph, eager, got_eager = graph_and_eager(
+            model, "ar", lambda e: e.ar_generate(ids, 128), packed_qkv=True
+        )
+        assert graph.effective_bucket == 1024
+        assert graph.stats.captures == 1
+    assert torch.equal(got_graph, got_eager)
+    assert graph.stats.passes == eager.stats.passes
