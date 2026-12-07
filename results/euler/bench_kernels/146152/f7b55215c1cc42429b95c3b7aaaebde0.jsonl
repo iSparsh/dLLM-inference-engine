@@ -1,0 +1,1 @@
+{"op": "rope_kv_write", "implementation": "ours+graph", "L": 97, "backend": "ours", "M": 1, "q_start": 96, "capacity": 4096, "block_size": 1, "ms": 0.009216000325977802, "bytes": 8708, "GB_per_s": 0.9448784388010637, "run_id": "f7b55215c1cc42429b95c3b7aaaebde0"}

@@ -1,0 +1,1 @@
+{"op": "silu_mul", "implementation": "torch+graph", "L": 128, "backend": "torch", "M": 32, "q_start": 96, "capacity": 4096, "block_size": 32, "ms": 0.009216000325977802, "bytes": 1720320, "GB_per_s": 186.66666006410725, "run_id": "00dc41cff6db479393ed4664ec867dc9"}

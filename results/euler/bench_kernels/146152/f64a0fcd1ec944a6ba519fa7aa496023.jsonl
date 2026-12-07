@@ -1,0 +1,1 @@
+{"op": "block_attention", "implementation": "hf_cat+graph", "L": 512, "backend": "torch", "M": 32, "q_start": 480, "capacity": 4096, "block_size": 32, "ms": 0.05734400078654289, "bytes": 720900, "GB_per_s": 12.571498153459428, "run_id": "f64a0fcd1ec944a6ba519fa7aa496023"}
