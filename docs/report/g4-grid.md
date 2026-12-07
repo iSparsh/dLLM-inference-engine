@@ -106,6 +106,6 @@ All 100-problem runs graded with [`dllm/hand_grades.py`](../../dllm/hand_grades.
 
 ## 5. Cross-GPU Replication & Deferred Hardware Profiling
 
-- **Euler (`NVIDIA RTX 4000 Ada Generation`, 20 GB VRAM, Ada SM 8.9):** Job scripts [`scripts/euler/run_g4_ops.sh`](../../scripts/euler/run_g4_ops.sh), [`scripts/euler/run_g4_grid_gsm8k.sh`](../../scripts/euler/run_g4_grid_gsm8k.sh), [`scripts/euler/run_g4_grid_prose.sh`](../../scripts/euler/run_g4_grid_prose.sh), and [`scripts/euler/run_g4_gsm8k_final.sh`](../../scripts/euler/run_g4_gsm8k_final.sh) are ready under the 45-minute `instruction` Slurm limit; submission steps live in [`scripts/euler/README_g4.md`](../../scripts/euler/README_g4.md).
-- **Desktop RTX 3090 (24 GB VRAM, Ampere SM 8.6):** Standalone runner [`scripts/run_3090_g4.sh`](../../scripts/run_3090_g4.sh) and teammate instructions in [`scripts/README_3090.md`](../../scripts/README_3090.md).
+- **Euler (`NVIDIA RTX 4000 Ada Generation` / `NVIDIA RTX 4000 SFF Ada`, 20 GB VRAM, Ada SM 8.9):** Self-contained 30-minute Slurm scripts (`setup_env.sh`, `run_tests.sh`, `bench_kernels.sh`, `bench_engine.sh`, `eval_gsm8k_subset.sh`, `bench_grid.sh`) and usage instructions live in [`scripts/euler/README.md`](../../scripts/euler/README.md).
+- **Desktop RTX 3090:** Deferred / cancelled for this submission; analysis focuses on the RTX 4060 Laptop measurements above and Euler Ada replication.
 - **Deferred `ncu` kernel roofline:** Hardware counters require a machine reboot (`RmProfilingAdminOnly = 0`); once rebooted, [`tools/ncu_kernels.sh`](../../tools/ncu_kernels.sh) collects DRAM/L2 roofline metrics across all 5 custom CUDA kernels into `results/ncu/*.csv`.

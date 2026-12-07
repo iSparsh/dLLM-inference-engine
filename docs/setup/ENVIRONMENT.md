@@ -95,27 +95,28 @@ Optional: with the model downloaded, you can run the harness on the CPU for quic
 
 Euler is UW's Slurm cluster. Our course partition (`instruction`) allocates **NVIDIA RTX 4000 SFF Ada** and **RTX 4000 Ada Generation** GPUs (both `sm_89`, 20 GB of memory, up to ~280 GB/s; SFF and full-height cards differ in TDP and boost clocks, so record the GPU name and clocks in `.meta.json`). Rules that matter: **never run programs on the login node** (CAE suspends accounts for it); compiling there is allowed. One GPU per job, 45 minutes maximum.
 
-**One-time setup** (one job; the first run downloads about 9 GB, so allow most of the 45 minutes):
+**One-time setup** (30-minute Slurm limit; the initial download is ~6.2 GB):
 
 ```bash
 ssh <cae-username>@euler.engr.wisc.edu
 git clone https://github.com/iSparsh/dLLM-inference-engine.git
 cd dLLM-inference-engine
+git switch main && git pull --ff-only
 sbatch scripts/euler/setup_env.sh        # installs uv, builds ~/dllm-venv, downloads both models to ~/hf_cache,
-                                         # builds our CUDA ops, runs the smoke test and pytest
-squeue -u $USER                          # wait until the job is gone
-cat slurm-<jobid>.out                    # check the smoke test line and that pytest has no failures
+                                         # builds our CUDA ops, unpacks golden fixtures, and runs the offline smoke test
+squeue -u $USER                          # wait until the job finishes
+cat slurm-<jobid>.out                    # check the Setup Summary table and offline smoke-test line
 ```
 
-**Day to day:**
+**Day to day:** See [`scripts/euler/README.md`](../../scripts/euler/README.md) for the full Euler job kit (`run_tests.sh`, `bench_kernels.sh`, `bench_engine.sh`, `eval_gsm8k_subset.sh`, `bench_grid.sh`):
 
 ```bash
-cd dLLM-inference-engine && git pull
-sbatch scripts/euler/run_tests.sh        # the test suite on a GPU
+cd dLLM-inference-engine && git pull --ff-only
+sbatch scripts/euler/run_tests.sh        # unpacks golden fixtures and runs full pytest on a GPU
 sbatch scripts/euler/run_smoke.sh        # the smoke test
 ```
 
-**Your own jobs:** copy `scripts/euler/job_template.sh` (it sets the partition, GPU, time limit, CUDA module, `~/dllm-venv` and `HF_HOME=~/hf_cache`), add your commands at the end, and `sbatch` it from the repo root. Keep each job under 45 minutes; split long sweeps into several jobs.
+**Your own jobs:** source `scripts/euler/job_template.sh` (it sets the `instruction` GPU partition, 30-min default limit, `nvidia/cuda/13.0.0`, per-job `TORCH_EXTENSIONS_DIR` in `/scratch`, `~/dllm-venv`, `HF_HOME=~/hf_cache`, and `HF_HUB_OFFLINE=1`), add your commands, and `sbatch` from the checkout root. Keep each job under 30–45 minutes; split long sweeps into separate jobs.
 
 Euler facts (from our probe job, 2026-11-17): CUDA modules up to `nvidia/cuda/13.0.0`, driver 580, compute nodes have internet access (Hugging Face and PyPI work), home directories are on a shared file system, and each node has a local `/scratch` disk.
 

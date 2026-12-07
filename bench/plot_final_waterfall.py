@@ -18,6 +18,8 @@ import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 
+from dllm.results import gpu_family
+
 
 DEFAULT_STAGES = [
     ("waterfall", "reference", "HF Reference\n(generate, dynamic KV)"),
@@ -62,9 +64,12 @@ def summarize_tag(folder: Path, tag: str) -> dict | None:
         if len(rows) != len(ref_rows) or (ids and ref_ids and ids != ref_ids):
             raise ValueError(f"{tag}: repeat prompt slice mismatch")
         for field in ("tau", "max_new_tokens", "capacity", "gpu"):
-            if meta.get(field) != ref_meta.get(field):
+            ref_val, val = ref_meta.get(field), meta.get(field)
+            cmp_ref = gpu_family(ref_val) if field == "gpu" else ref_val
+            cmp_val = gpu_family(val) if field == "gpu" else val
+            if cmp_val != cmp_ref:
                 raise ValueError(
-                    f"{tag}: repeat {field} mismatch ({ref_meta.get(field)!r} vs {meta.get(field)!r})"
+                    f"{tag}: repeat {field} mismatch ({ref_val!r} vs {val!r})"
                 )
 
     ms_per_pass: list[float] = []
@@ -126,9 +131,12 @@ def build_final_waterfall(
         ):
             raise ValueError(f"Waterfall stage {label!r} prompt slice mismatch vs baseline")
         for field in ("tau", "max_new_tokens", "gpu"):
-            if st[field] != ref_stat[field]:
+            ref_val, val = ref_stat[field], st[field]
+            cmp_ref = gpu_family(ref_val) if field == "gpu" else ref_val
+            cmp_val = gpu_family(val) if field == "gpu" else val
+            if cmp_val != cmp_ref:
                 raise ValueError(
-                    f"Waterfall stage {label!r} {field} mismatch ({ref_stat[field]!r} vs {st[field]!r})"
+                    f"Waterfall stage {label!r} {field} mismatch ({ref_val!r} vs {val!r})"
                 )
 
     labels = [lbl for lbl, _ in stages][::-1]

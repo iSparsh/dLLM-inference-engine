@@ -14,6 +14,7 @@ from statistics import mean
 from typing import NamedTuple
 
 from dllm.hand_grades import final_grade, load_hand_grades
+from dllm.results import gpu_family
 
 
 class Run(NamedTuple):
@@ -90,10 +91,14 @@ def reference_for(engine_run: Run, reference_runs: list[Run]) -> Run:
         )
     reference = matches[0]
     for setting in ("gpu", "max_new_tokens"):
-        if reference.meta[setting] != engine_run.meta[setting]:
+        ref_val = reference.meta[setting]
+        eng_val = engine_run.meta[setting]
+        cmp_ref = gpu_family(ref_val) if setting == "gpu" else ref_val
+        cmp_eng = gpu_family(eng_val) if setting == "gpu" else eng_val
+        if cmp_ref != cmp_eng:
             raise ValueError(
                 f"{engine_run.setting}: the engine ran with {setting} "
-                f"{engine_run.meta[setting]!r}, the reference with {reference.meta[setting]!r}."
+                f"{eng_val!r}, the reference with {ref_val!r}."
             )
     if set(reference.rows) != set(engine_run.rows):
         raise ValueError(f"{engine_run.setting}: the runs cover different problems.")

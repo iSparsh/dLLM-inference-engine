@@ -3,7 +3,7 @@ from pathlib import Path
 
 import pytest
 
-from eval.gsm8k import extract_answer, is_correct, main, prefill_passes
+from eval.gsm8k import extract_answer, is_correct, main, prefill_passes, select_problems
 
 
 @pytest.mark.parametrize(
@@ -92,3 +92,23 @@ def test_prefill_passes_and_tie_check_model_guard(tmp_path: Path, monkeypatch: p
     monkeypatch.setattr(sys, "argv", ["tie_check.py", str(eng), str(ref)])
     with pytest.raises(ValueError, match="only supports model='ar'"):
         tie_check.main()
+
+
+def test_select_problems_determinism_and_validation() -> None:
+    items = [{"id": f"gsm8k-{i:04d}"} for i in range(100)]
+    s1 = select_problems(items, seed=42, n=25)
+    s2 = select_problems(items, seed=42, n=25)
+    s3 = select_problems(items, seed=99, n=25)
+    assert s1 == s2
+    assert len(s1) == 25
+    assert s1 != s3
+    # Sorted order from original problem list is preserved.
+    indices = [int(x["id"].split("-")[1]) for x in s1]
+    assert indices == sorted(indices)
+
+    with pytest.raises(ValueError, match="--limit"):
+        select_problems(items, limit=10, seed=42, n=10)
+    with pytest.raises(ValueError, match="together"):
+        select_problems(items, seed=42)
+    with pytest.raises(ValueError, match="between 1 and 100"):
+        select_problems(items, seed=42, n=101)

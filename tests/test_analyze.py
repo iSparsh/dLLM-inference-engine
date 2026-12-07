@@ -220,6 +220,24 @@ def test_compare_engine_rejects_mismatched_gpu(tmp_path: Path) -> None:
         compare_engine(reference, engine)
 
 
+def test_gpu_family_accepts_both_euler_rtx4000_ada_variants(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    rows = [graded_row("a", [1, 2], True)]
+    ref_dir = tmp_path / "mixed"
+    ref_dir.mkdir()
+    write_engine_run(ref_dir, "r1", "reference", rows, gpu="NVIDIA RTX 4000 SFF Ada", tau=0.9)
+    write_engine_run(ref_dir, "r2", "reference", rows, gpu="NVIDIA RTX 4000 Ada Generation", tau=0.8)
+    runs = load_runs(ref_dir)
+    assert len(runs) == 2
+
+    ref = write_engine_run(tmp_path, "ref", "reference", rows, gpu="NVIDIA RTX 4000 SFF Ada")
+    eng = write_engine_run(tmp_path, "ours", "ours", rows, gpu="NVIDIA RTX 4000 Ada Generation")
+    compare_engine(ref, eng)
+    out = capsys.readouterr().out
+    assert "Exact token matches including EOS: 1/1" in out
+
+
 def test_analyze_main_skips_empty_commit_rule_chart_and_creates_dir(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
