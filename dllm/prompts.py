@@ -18,3 +18,17 @@ def gsm8k_prompt_ids(
     return tokenizer.apply_chat_template(
         gsm8k_messages(question), add_generation_prompt=True, return_tensors="pt"
     ).to(device)[0]
+
+
+def prose_messages(prompt: str) -> list[dict]:
+    """Chat messages for one non-math prompt, wrapped identically for both models."""
+    return [{"role": "user", "content": prompt}]
+
+
+def prose_prompt_ids(
+    tokenizer: PreTrainedTokenizerBase, prompt: str, device: torch.device | str
+) -> torch.Tensor:
+    """1-D non-math prompt token ids, wrapped in the model's own chat template."""
+    return tokenizer.apply_chat_template(
+        prose_messages(prompt), add_generation_prompt=True, return_tensors="pt"
+    ).to(device)[0]

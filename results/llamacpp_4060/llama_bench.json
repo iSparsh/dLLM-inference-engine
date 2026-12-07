@@ -1,0 +1,82 @@
+{
+  "meta": {
+    "gpu": "NVIDIA GeForce RTX 4060 Laptop GPU",
+    "driver": "620.85.02",
+    "clocks": {
+      "sm_mhz": 210,
+      "mem_mhz": 405,
+      "power_limit_w": null,
+      "default_power_limit_w": 80.0
+    },
+    "power_profile": "performance",
+    "ac_online": true,
+    "git_sha": "d8eb6a5af5b08b11f52a3b65227ef585cf459f9f",
+    "repeats": 5,
+    "flash_attn": 1,
+    "n_gpu_layers": 99
+  },
+  "bf16": {
+    "build_commit": "792fcf4",
+    "gpu_info": "NVIDIA GeForce RTX 4060 Laptop GPU",
+    "model_type": "qwen2 1.5B BF16",
+    "model_filename": "/home/sparsh/Documents/ece759-plan-tests/gguf/qwen2.5-1.5b-instruct-bf16.gguf",
+    "flash_attn": 1,
+    "n_gpu_layers": 99,
+    "pp128": {
+      "n_prompt": 128,
+      "avg_ts": 6169.23,
+      "stddev_ts": 267.19,
+      "samples_ts": [
+        5691.32,
+        6281.83,
+        6293.23,
+        6290.21,
+        6289.58
+      ]
+    },
+    "tg128": {
+      "n_gen": 128,
+      "avg_ts": 75.68,
+      "stddev_ts": 0.03,
+      "samples_ts": [
+        75.65,
+        75.74,
+        75.67,
+        75.68,
+        75.67
+      ]
+    }
+  },
+  "f16": {
+    "build_commit": "792fcf4",
+    "gpu_info": "NVIDIA GeForce RTX 4060 Laptop GPU",
+    "model_type": "qwen2 1.5B F16",
+    "model_filename": "/home/sparsh/Documents/ece759-plan-tests/gguf/qwen2.5-1.5b-instruct-f16.gguf",
+    "flash_attn": 1,
+    "n_gpu_layers": 99,
+    "pp128": {
+      "n_prompt": 128,
+      "avg_ts": 5909.69,
+      "stddev_ts": 104.01,
+      "samples_ts": [
+        5725.03,
+        5976.54,
+        5949.96,
+        5954.78,
+        5942.13
+      ]
+    },
+    "tg128": {
+      "n_gen": 128,
+      "avg_ts": 75.2,
+      "stddev_ts": 1.18,
+      "samples_ts": [
+        73.09,
+        75.71,
+        75.71,
+        75.76,
+        75.72
+      ]
+    }
+  }
+}

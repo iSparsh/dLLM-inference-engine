@@ -1,0 +1,10 @@
+{"prompt_id": "prose-0001", "prompt_tokens": 39, "gen_tokens": 133, "passes": 133, "ms_total": 2061.46, "ms_per_pass": 15.5, "tok_per_s": 64.52, "tokens_per_pass": 1.0, "run_id": "8db0b37e1a31445d90d3c33318186e6b"}
+{"prompt_id": "prose-0002", "prompt_tokens": 43, "gen_tokens": 188, "passes": 188, "ms_total": 2922.64, "ms_per_pass": 15.546, "tok_per_s": 64.33, "tokens_per_pass": 1.0, "run_id": "8db0b37e1a31445d90d3c33318186e6b"}
+{"prompt_id": "prose-0003", "prompt_tokens": 45, "gen_tokens": 116, "passes": 116, "ms_total": 1798.31, "ms_per_pass": 15.503, "tok_per_s": 64.5, "tokens_per_pass": 1.0, "run_id": "8db0b37e1a31445d90d3c33318186e6b"}
+{"prompt_id": "prose-0004", "prompt_tokens": 43, "gen_tokens": 123, "passes": 123, "ms_total": 1909.08, "ms_per_pass": 15.521, "tok_per_s": 64.43, "tokens_per_pass": 1.0, "run_id": "8db0b37e1a31445d90d3c33318186e6b"}
+{"prompt_id": "prose-0005", "prompt_tokens": 43, "gen_tokens": 414, "passes": 414, "ms_total": 6499.78, "ms_per_pass": 15.7, "tok_per_s": 63.69, "tokens_per_pass": 1.0, "run_id": "8db0b37e1a31445d90d3c33318186e6b"}
+{"prompt_id": "prose-0006", "prompt_tokens": 41, "gen_tokens": 264, "passes": 264, "ms_total": 4139.34, "ms_per_pass": 15.679, "tok_per_s": 63.78, "tokens_per_pass": 1.0, "run_id": "8db0b37e1a31445d90d3c33318186e6b"}
+{"prompt_id": "prose-0007", "prompt_tokens": 44, "gen_tokens": 512, "passes": 512, "ms_total": 8150.55, "ms_per_pass": 15.919, "tok_per_s": 62.82, "tokens_per_pass": 1.0, "run_id": "8db0b37e1a31445d90d3c33318186e6b"}
+{"prompt_id": "prose-0008", "prompt_tokens": 44, "gen_tokens": 470, "passes": 470, "ms_total": 7404.63, "ms_per_pass": 15.755, "tok_per_s": 63.47, "tokens_per_pass": 1.0, "run_id": "8db0b37e1a31445d90d3c33318186e6b"}
+{"prompt_id": "prose-0009", "prompt_tokens": 45, "gen_tokens": 130, "passes": 130, "ms_total": 2017.89, "ms_per_pass": 15.522, "tok_per_s": 64.42, "tokens_per_pass": 1.0, "run_id": "8db0b37e1a31445d90d3c33318186e6b"}
+{"prompt_id": "prose-0010", "prompt_tokens": 41, "gen_tokens": 300, "passes": 300, "ms_total": 4687.76, "ms_per_pass": 15.626, "tok_per_s": 64.0, "tokens_per_pass": 1.0, "run_id": "8db0b37e1a31445d90d3c33318186e6b"}

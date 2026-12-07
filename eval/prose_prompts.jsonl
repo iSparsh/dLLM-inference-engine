@@ -1,0 +1,10 @@
+{"id": "prose-0001", "prompt": "Give me a short introduction to large language models."}
+{"id": "prose-0002", "prompt": "Explain how a graphics processing unit differs from a central processing unit."}
+{"id": "prose-0003", "prompt": "Summarize the main causes of the seasons on Earth in one concise paragraph."}
+{"id": "prose-0004", "prompt": "Write a polite email declining a meeting invitation due to a schedule conflict."}
+{"id": "prose-0005", "prompt": "Describe three practical ways to reduce memory bandwidth pressure in deep learning inference."}
+{"id": "prose-0006", "prompt": "Give a clear beginner explanation of how hash tables handle collisions."}
+{"id": "prose-0007", "prompt": "Outline a five-step checklist for debugging a flaky multi-threaded program."}
+{"id": "prose-0008", "prompt": "Compare lossless and lossy data compression with one concrete example of each."}
+{"id": "prose-0009", "prompt": "Write a brief overview of how TCP ensures reliable packet delivery over an unreliable network."}
+{"id": "prose-0010", "prompt": "List four best practices for writing reproducible scientific benchmark reports."}
