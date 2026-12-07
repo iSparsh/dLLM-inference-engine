@@ -1,0 +1,43 @@
+{
+  "tag": "gsm8k__ar_ours",
+  "repeat": 1,
+  "suite": "gsm8k",
+  "prompts_file": "eval/gsm8k_100.jsonl",
+  "engine": "ours",
+  "model": "ar",
+  "tau": null,
+  "block_size": 1,
+  "sub_block": null,
+  "max_new_tokens": 512,
+  "capacity": 1024,
+  "bucket": 1024,
+  "graphs": true,
+  "packed_qkv": true,
+  "early_stop": null,
+  "p2": false,
+  "captures": 1,
+  "prefill_attention": "ours_if_aligned",
+  "gpu": "NVIDIA GeForce RTX 4060 Laptop GPU",
+  "driver": "620.85.02",
+  "clocks": {
+    "sm_mhz": 2505,
+    "mem_mhz": 8001,
+    "power_limit_w": null,
+    "default_power_limit_w": 80.0
+  },
+  "power_profile": "performance",
+  "ac_online": true,
+  "git_sha": "d8eb6a5af5b08b11f52a3b65227ef585cf459f9f",
+  "host": "victus-cachyos",
+  "torch": "2.14.1+cu130",
+  "ops": {
+    "add_rmsnorm": "ours",
+    "rope_kv_write": "ours",
+    "block_attention": "ours",
+    "silu_mul": "ours",
+    "select_commit": "ours",
+    "example_axpy": "ours"
+  },
+  "run_id": "7feeaf288e9d42348a32de138fb733b7",
+  "slurm_job_id": null
+}

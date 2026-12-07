@@ -1,0 +1,43 @@
+{
+  "tag": "prose__ar_ref",
+  "repeat": 3,
+  "suite": "prose",
+  "prompts_file": "eval/prose_prompts.jsonl",
+  "engine": "hf",
+  "model": "ar",
+  "tau": null,
+  "block_size": 1,
+  "sub_block": null,
+  "max_new_tokens": 512,
+  "capacity": null,
+  "bucket": null,
+  "graphs": false,
+  "packed_qkv": false,
+  "early_stop": null,
+  "p2": false,
+  "captures": null,
+  "prefill_attention": null,
+  "gpu": "NVIDIA GeForce RTX 4060 Laptop GPU",
+  "driver": "620.85.02",
+  "clocks": {
+    "sm_mhz": 2520,
+    "mem_mhz": 8001,
+    "power_limit_w": null,
+    "default_power_limit_w": 80.0
+  },
+  "power_profile": "performance",
+  "ac_online": true,
+  "git_sha": "d8eb6a5af5b08b11f52a3b65227ef585cf459f9f",
+  "host": "victus-cachyos",
+  "torch": "2.14.1+cu130",
+  "ops": {
+    "add_rmsnorm": "torch",
+    "rope_kv_write": "torch",
+    "block_attention": "torch",
+    "silu_mul": "torch",
+    "select_commit": "torch",
+    "example_axpy": "torch"
+  },
+  "run_id": "8db0b37e1a31445d90d3c33318186e6b",
+  "slurm_job_id": null
+}

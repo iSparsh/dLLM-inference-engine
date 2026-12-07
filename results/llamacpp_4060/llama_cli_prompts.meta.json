@@ -1,0 +1,34 @@
+{
+  "gpu": "NVIDIA GeForce RTX 4060 Laptop GPU",
+  "driver": "620.85.02",
+  "clocks": {
+    "sm_mhz": 2520,
+    "mem_mhz": 8001,
+    "power_limit_w": null,
+    "default_power_limit_w": 80.0
+  },
+  "power_profile": "performance",
+  "ac_online": true,
+  "git_sha": "d8eb6a5af5b08b11f52a3b65227ef585cf459f9f",
+  "gguf": "/home/sparsh/Documents/ece759-plan-tests/gguf/qwen2.5-1.5b-instruct-bf16.gguf",
+  "build_commit": "792fcf4",
+  "max_new_tokens": 512,
+  "suite_totals": {
+    "gsm8k": {
+      "prompts": 10,
+      "total_tokens": 2902,
+      "total_ms": 39942.61,
+      "decode_ms": 39278.54,
+      "e2e_tok_per_s": 72.65,
+      "decode_tok_per_s": 73.63
+    },
+    "prose": {
+      "prompts": 10,
+      "total_tokens": 2707,
+      "total_ms": 37230.14,
+      "decode_ms": 36605.19,
+      "e2e_tok_per_s": 72.71,
+      "decode_tok_per_s": 73.68
+    }
+  }
+}
