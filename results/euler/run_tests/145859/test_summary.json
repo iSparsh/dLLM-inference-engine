@@ -1,0 +1,8 @@
+{
+  "run_id": "145859",
+  "gpu": "NVIDIA RTX 4000 Ada Generation",
+  "golden_cases": 27,
+  "exit_code": 0,
+  "elapsed_s": 252,
+  "pytest_summary": "322 passed in 246.95s (0:04:06)"
+}
