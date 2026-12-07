@@ -5,14 +5,14 @@ import pytest
 
 from dllm.hand_grades import HAND_GRADES, final_grade, load_hand_grades, text_sha256
 
-RESULTS_FOLDERS = tuple(sorted(p for p in Path("results").glob("*gsm8k*") if p.is_dir()))
+RESULTS_FOLDERS = tuple(sorted(p for p in Path("results").rglob("*gsm8k*") if p.is_dir()))
 
 
 def saved_rows() -> list[dict]:
     return [
         json.loads(line)
         for folder in RESULTS_FOLDERS
-        for rows_path in folder.glob("*.jsonl")
+        for rows_path in folder.rglob("*.jsonl")
         for line in rows_path.read_text().splitlines()
         if line.strip()
     ]
