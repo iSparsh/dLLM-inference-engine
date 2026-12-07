@@ -150,10 +150,14 @@ Summarize: achieved memory throughput, occupancy, warp stall reasons, and what l
 
 ## Problem 5 (M2). Inside the engine
 
-a) With the Engine slice, switch both ops to `ours` in the driver (`ops.set_backend("block_attention", "ours")`, same for `rope_kv_write`, before the graphs are captured) and check that generation still matches the reference token for token on the parity prompts:
+a) With the Engine slice, establish the stock-op driver baseline, then switch both ops to `ours` in the driver (`ops.set_backend("block_attention", "ours")`, same for `rope_kv_write`) before the graphs are captured. Enable the CUDA ops separately, test each against its numerical contract and against the stock driver on identical pass inputs, and inspect any differing commit or seed decision for a confidence-threshold crossing or close logits. Then compare generated token IDs and paired grades on matched GSM8K runs:
 ```
 uv run pytest tests/test_engine.py -v      # the Engine slice's parity test
+uv run python eval/gsm8k.py --engine reference --out results/gsm8k-ref
+uv run python eval/gsm8k.py --engine ours --ours block_attention,rope_kv_write --out results/gsm8k-ours
+uv run python eval/analyze.py --compare-engine results/gsm8k-ref/*.meta.json results/gsm8k-ours/*.meta.json
 ```
+`eval/engine_check.py` gives the same agreement check for a whole results folder.
 
 b) Report the change in end-to-end ms per pass with your two ops switched on, everything else unchanged. This is your bar in the waterfall chart.
 

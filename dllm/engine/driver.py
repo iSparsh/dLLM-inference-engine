@@ -176,7 +176,7 @@ class Engine:
         """Eager prefill with HF's unpacked MLP GEMM shapes (see SinglePass.forward)."""
         self.net.start.fill_(0)
         length = self._length(0, len(ids))
-        return self.net.forward(ids, length, last_only, packed=False)
+        return self.net.forward(ids, length, last_only, packed=False, stock_attention=True)
 
     @torch.inference_mode()
     def generate(self, ids: Tensor, max_new_tokens: int = 64, tau: float = 0.9) -> Tensor:
