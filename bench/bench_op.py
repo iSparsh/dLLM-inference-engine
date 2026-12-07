@@ -107,7 +107,7 @@ def main() -> None:
     p.add_argument(
         "--sweep-L",
         action="store_true",
-        help="Time all 15 attention shape/length combinations.",
+        help="Time all 18 attention shape/length combinations.",
     )
     p.add_argument(
         "--out-dir",
@@ -135,7 +135,7 @@ def main() -> None:
         p.error("--iters must be positive")
     ops.set_backend(a.op, a.backend)
     shapes = [a.m] if a.m else ([32] if a.op == "select_commit" else [1, 32, 64])
-    lengths = [128, 512, 1024, 2048, 4096] if a.sweep_L else [a.L]
+    lengths = [128, 256, 512, 1024, 2048, 4096] if a.sweep_L else [a.L]
     implementation = a.baseline or (
         "torch_full_capacity_reference"
         if a.op == "block_attention" and a.backend == "torch"
