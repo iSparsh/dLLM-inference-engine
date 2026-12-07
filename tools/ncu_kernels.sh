@@ -64,7 +64,10 @@ profile_one() {
     -k "regex:${kregex}" --launch-skip "${skip}" --launch-count "${count}" \
     --cache-control none -o "$rep" \
     .venv/bin/python bench/bench_op.py "$@" --iters 3
-  ncu --import "${rep}.ncu-rep" --csv --page details > "$csv"
+  # Newer ncu versions write compressed .ncu-repz reports; accept either.
+  local repfile="${rep}.ncu-rep"
+  [[ -f "$repfile" ]] || repfile="${rep}.ncu-repz"
+  ncu --import "$repfile" --csv --page details > "$csv"
   echo "Exported CSV: $csv"
   .venv/bin/python - "$csv" <<'PY'
 import csv, sys
@@ -95,4 +98,16 @@ profile_one k3_rope_kv_write   'rope_kv_write_kernel' 1 1 --op rope_kv_write   -
 profile_one k3_add_rmsnorm     'rms_(kernel|vec)' 1 1 --op add_rmsnorm     --backend ours --m 32
 profile_one k3_silu_mul        'silu_(mul_kernel|vec)' 1 1 --op silu_mul        --backend ours --m 32
 
-echo "Done. Raw reports in artifacts/ncu/*.ncu-rep; CSV summaries in results/ncu/*.csv."
+# K2 reads a KV cache that the weight stream evicts from L2 in the real engine, so also
+# profile it with caches flushed (--cache-control all) at short and long context.
+for L in 1024 4096; do
+  CUDA_HOME="${CUDA_HOME:-/opt/cuda}" ncu --section SpeedOfLight --section MemoryWorkloadAnalysis \
+    --force-overwrite -k 'regex:block_attention|k2_combine' --launch-skip 2 --launch-count 2 \
+    --cache-control all -o "artifacts/ncu/k2_cold_L${L}" \
+    .venv/bin/python bench/bench_op.py --op block_attention --backend ours --m 32 --L "$L" --iters 3
+  cold="artifacts/ncu/k2_cold_L${L}.ncu-rep"
+  [[ -f "$cold" ]] || cold="${cold}z"
+  ncu --import "$cold" --csv --page details > "results/ncu/k2_block_attention_cold_L${L}.csv"
+done
+
+echo "Done. Raw reports in artifacts/ncu/ (*.ncu-rep or *.ncu-repz); CSV summaries in results/ncu/*.csv."
