@@ -18,7 +18,7 @@ __device__ float reduce(float v, bool maximum) {
 __global__ void partial_kernel(const __nv_bfloat16* l,int64_t stride,const int* w,float* p) {
   int slot=w[0]+blockIdx.y, chunk=blockIdx.x, t=threadIdx.x;
   int o=(blockIdx.y*N+chunk)*2;
-  if(slot>=w[1] || slot>=32) {if(!t){p[o]=-INFINITY;p[o+1]=0;} return;}
+  if(slot<0 || slot>=w[1] || slot>=32) {if(!t){p[o]=-INFINITY;p[o+1]=0;} return;}
   l+=int64_t(max(slot-1,0))*stride;
   float values[16], m=-INFINITY;
   #pragma unroll
@@ -40,14 +40,15 @@ __global__ void candidate_kernel(const __nv_bfloat16* l,int64_t stride,const int
   int row=blockIdx.y, chunk=blockIdx.x,t=threadIdx.x,slot=w[0]+row,o=row*N+chunk;
   float m=r[2*row],s=r[2*row+1];
   // Skip a chunk only if even its maximum rounds below the global maximum.
-  if(slot>=w[1] || slot>=32 || rounded(expf(p[2*o]-m)/s)<rounded(1.f/s)){if(!t)g[o]=V;return;}
+  if(slot<0 || slot>=w[1] || slot>=32 || rounded(expf(p[2*o]-m)/s)<rounded(1.f/s)){if(!t)g[o]=V;return;}
   l+=int64_t(max(slot-1,0))*stride; int best=V;
   for(int i=chunk*C+t;i<min(V,(chunk+1)*C);i+=256) if(rounded(expf(__bfloat162float(l[i])-m)/s)==rounded(1.f/s)) best=min(best,i);
   // Integer indices are exactly representable as float; max of negatives is min.
   float b=reduce(-float(best),true); if(!t)g[o]=int(-b);
 }
 __global__ void commit_kernel(const float* r,const int* g,int64_t* tokens,const int* w,int* stats,float tau,int64_t mask){
-  int i=threadIdx.x, k=i-w[0]; bool active=i>=w[0]&&i<w[1], eligible=active&&tokens[i]==mask;
+  int w1=min(w[1],w[0]+8), i=threadIdx.x, k=i-w[0];
+  bool active=i>=w[0]&&i<w1, eligible=active&&tokens[i]==mask;
   float p=eligible?rounded(1.f/r[2*k+1]):-INFINITY, best=p;
   for(int d=16;d;d/=2)best=fmaxf(best,__shfl_xor_sync(0xffffffff,best,d));
   unsigned ties=__ballot_sync(0xffffffff,eligible&&p==best);

@@ -35,10 +35,13 @@ __global__ void __launch_bounds__(kHalf * 16)
                          int64_t kc_s0, int64_t kc_s1,
                          __nv_bfloat16 *__restrict__ v_cache, int64_t vc_s0,
                          int64_t vc_s1, const int *__restrict__ q_start,
+                         int64_t cache_len,
                          const __nv_bfloat16 *__restrict__ cos, int64_t cos_s0,
                          const __nv_bfloat16 *__restrict__ sin, int64_t sin_s0) {
   const int row = blockIdx.x, d = threadIdx.x, y = threadIdx.y;
   const int64_t p = *q_start + row;
+  if (p < 0 || p >= cache_len)
+    return;
 
   if (y >= 14) { // value head: plain copy into the cache
     const __nv_bfloat16 *src = v + row * v_s0 + (y - 14) * v_s1;
@@ -92,7 +95,8 @@ void rope_kv_write(at::Tensor q, at::Tensor k, at::Tensor v, at::Tensor k_cache,
       bf(q), q.stride(0), q.stride(1), bf(k), k.stride(0), k.stride(1), bf(v),
       v.stride(0), v.stride(1), bf(k_cache), k_cache.stride(0),
       k_cache.stride(1), bf(v_cache), v_cache.stride(0), v_cache.stride(1),
-      q_start.data_ptr<int>(), bf(cos), cos.stride(0), bf(sin), sin.stride(0));
+      q_start.data_ptr<int>(), k_cache.size(1), bf(cos), cos.stride(0), bf(sin),
+      sin.stride(0));
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 } // namespace

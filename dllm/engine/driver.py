@@ -24,6 +24,7 @@ block-aligned (or a single row); otherwise it uses PyTorch SDPA over a bucketed 
 An explicit `bucket` always wins (0 or less means the whole capacity).
 """
 
+import os
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 
@@ -188,6 +189,9 @@ class Engine:
             self.packed_qkv,
             self.p2,
             self.p2_packed,
+            os.environ.get("DLLM_K2_VERSION"),
+            os.environ.get("DLLM_K2_ROWS"),
+            os.environ.get("DLLM_K2_CHUNK"),
             tuple(sorted(ops.available().items())),
         )
         if key not in self.captured:

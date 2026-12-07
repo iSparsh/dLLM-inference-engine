@@ -38,10 +38,10 @@ constexpr int kHeads = 12;
 constexpr int kGroup = 6; // query heads per KV head
 constexpr int kDim = 128;
 
-// Last key (exclusive) that absolute position p may see.
+// Last key (exclusive) that absolute position p may see, bounded by cache_len.
 __device__ __forceinline__ int visible_end(int start, int m_rows, int p,
-                                           int block_size) {
-  return min(start + m_rows, (p / block_size + 1) * block_size);
+                                           int block_size, int cache_len) {
+  return min(min(start + m_rows, (p / block_size + 1) * block_size), cache_len);
 }
 
 // ---------------------------------------------------------------- v1 ------
@@ -69,11 +69,12 @@ __global__ void __launch_bounds__(kV1Threads)
                        int64_t k_s0, int64_t k_s1,
                        const __nv_bfloat16 *__restrict__ v, int64_t v_s0,
                        int64_t v_s1, const int *__restrict__ q_start, int m_rows,
-                       int block_size, float scale,
+                       int block_size, int cache_len, float scale,
                        __nv_bfloat16 *__restrict__ out) {
   const int h = blockIdx.x, row = blockIdx.y, t = threadIdx.x;
   const int start = *q_start;
-  const int end = visible_end(start, m_rows, start + row, block_size);
+  const int end =
+      visible_end(start, m_rows, start + row, block_size, cache_len);
   const __nv_bfloat16 *kh = k + (h / kGroup) * k_s0;
   const __nv_bfloat16 *vh = v + (h / kGroup) * v_s0;
 
@@ -170,7 +171,7 @@ __global__ void __launch_bounds__(kV2Threads)
                        int64_t k_s0, int64_t k_s1,
                        const __nv_bfloat16 *__restrict__ v, int64_t v_s0,
                        int64_t v_s1, const int *__restrict__ q_start, int m_rows,
-                       int rows, int block_size, float scale,
+                       int rows, int block_size, int cache_len, float scale,
                        __nv_bfloat16 *__restrict__ out, int chunk,
                        float *__restrict__ o_part, float *__restrict__ m_part,
                        float *__restrict__ l_part) {
@@ -179,8 +180,8 @@ __global__ void __launch_bounds__(kV2Threads)
   const int start = *q_start;
   const int n_vec = rows * kGroup; // query vectors in this block
   // Rows are in increasing position order, so the last row sees the most.
-  const int tile_end =
-      visible_end(start, m_rows, start + row0 + rows - 1, block_size);
+  const int tile_end = visible_end(start, m_rows, start + row0 + rows - 1,
+                                   block_size, cache_len);
   const int kbeg = Split ? blockIdx.z * chunk : 0;
   if (kbeg >= tile_end) // whole block uniform, before any __syncthreads
     return;
@@ -206,7 +207,7 @@ __global__ void __launch_bounds__(kV2Threads)
     vec[i] = warp + i * kV2Warps;
     end[i] = vec[i] < n_vec ? visible_end(start, m_rows,
                                           start + row0 + vec[i] / kGroup,
-                                          block_size)
+                                          block_size, cache_len)
                             : 0; // unused slot: sees nothing
     m[i] = -INFINITY;
     l[i] = 0.f; // per-lane partial sum, reduced across the warp at the end
@@ -327,14 +328,16 @@ __global__ void __launch_bounds__(kV2Threads)
 __global__ void __launch_bounds__(128)
     k2_combine(const float *__restrict__ o_part, const float *__restrict__ m_part,
                const float *__restrict__ l_part, const int *__restrict__ q_start,
-               int m_rows, int block_size, int chunk,
+               int m_rows, int block_size, int cache_len, int chunk,
                __nv_bfloat16 *__restrict__ out) {
   const int rh = blockIdx.x * 4 + threadIdx.x / 32, lane = threadIdx.x % 32;
   if (rh >= m_rows * kHeads)
     return;
   const int start = *q_start, row = rh / kHeads;
   const int n_chunks =
-      (visible_end(start, m_rows, start + row, block_size) + chunk - 1) / chunk;
+      (visible_end(start, m_rows, start + row, block_size, cache_len) +
+       chunk - 1) /
+      chunk;
   const int64_t stride = static_cast<int64_t>(m_rows) * kHeads;
   float m = -INFINITY;
   for (int c = 0; c < n_chunks; ++c)
@@ -381,6 +384,7 @@ at::Tensor block_attention(at::Tensor q, at::Tensor k_cache, at::Tensor v_cache,
               "unsupported block_size or M (need M = 1 or a multiple of 32)");
   c10::cuda::CUDAGuard guard(q.device());
   const int m_rows = static_cast<int>(q.size(0));
+  const int cache_len = static_cast<int>(k_cache.size(1));
   auto out = at::empty({m_rows, kHeads, kDim}, q.options());
   auto bf = [](const at::Tensor &x) {
     return reinterpret_cast<const __nv_bfloat16 *>(x.data_ptr<at::BFloat16>());
@@ -394,8 +398,8 @@ at::Tensor block_attention(at::Tensor q, at::Tensor k_cache, at::Tensor v_cache,
     block_attention_v1<<<dim3(kHeads, m_rows), kV1Threads, 0, stream>>>(
         bf(q), q.stride(0), q.stride(1), bf(k_cache), k_cache.stride(0),
         k_cache.stride(1), bf(v_cache), v_cache.stride(0), v_cache.stride(1),
-        q_start.data_ptr<int>(), m_rows, static_cast<int>(block_size), scale,
-        o);
+        q_start.data_ptr<int>(), m_rows, static_cast<int>(block_size),
+        cache_len, scale, o);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
     return out;
   }
@@ -436,7 +440,7 @@ at::Tensor block_attention(at::Tensor q, at::Tensor k_cache, at::Tensor v_cache,
       bf(q), q.stride(0), q.stride(1), bf(k_cache), k_cache.stride(0),         \
       k_cache.stride(1), bf(v_cache), v_cache.stride(0), v_cache.stride(1),    \
       q_start.data_ptr<int>(), m_rows, rows, static_cast<int>(block_size),     \
-      scale, o, chunk, fp(o_part), fp(m_part), fp(l_part))
+      cache_len, scale, o, chunk, fp(o_part), fp(m_part), fp(l_part))
 #define K2_DISPATCH(NQ)                                                        \
   if (split) {                                                                 \
     if (vec)                                                                   \
@@ -463,7 +467,7 @@ at::Tensor block_attention(at::Tensor q, at::Tensor k_cache, at::Tensor v_cache,
   if (split) {
     k2_combine<<<(m_rows * kHeads + 3) / 4, 128, 0, stream>>>(
         fp(o_part), fp(m_part), fp(l_part), q_start.data_ptr<int>(), m_rows,
-        static_cast<int>(block_size), chunk, o);
+        static_cast<int>(block_size), cache_len, chunk, o);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
   }
   return out;

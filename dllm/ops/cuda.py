@@ -20,7 +20,7 @@ def load() -> None:
     src = Path(__file__).resolve().parents[2] / "csrc"
     if not (src / "ops.cpp").exists():
         src = Path(sysconfig.get_path("data")) / "share/dllm/csrc"
-    os.environ.setdefault("TORCH_CUDA_ARCH_LIST", "8.6;8.9")
+    os.environ.setdefault("TORCH_CUDA_ARCH_LIST", "8.6;8.9+PTX")
     os.environ.setdefault("MAX_JOBS", "2")  # Bound simultaneous nvcc host compilations.
     sources = [src / "ops.cpp", *sorted(src.glob("*.cu"))]
     jit_load(
