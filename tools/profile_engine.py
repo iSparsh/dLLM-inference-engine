@@ -292,7 +292,7 @@ def run(args: argparse.Namespace, ours: list[str], rows: int) -> None:
             "rows": rows,
             "attention_length": length,
             "capacity": args.capacity,
-            "bucket": engine.bucket,
+            "bucket": getattr(engine, "effective_bucket", engine.bucket),
             "packed_qkv": bool(kwargs.get("packed_qkv")),
             "profile_passes": args.profile_passes,
             "timing_iters": args.timing_iters,
