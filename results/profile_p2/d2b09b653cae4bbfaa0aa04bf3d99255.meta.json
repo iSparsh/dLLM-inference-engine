@@ -1,0 +1,44 @@
+{
+  "model": "dllm",
+  "tau": 0.9,
+  "ours": [
+    "add_rmsnorm",
+    "rope_kv_write",
+    "block_attention",
+    "silu_mul",
+    "select_commit",
+    "example_axpy"
+  ],
+  "L": 256,
+  "rows": 64,
+  "attention_length": 2048,
+  "capacity": 2048,
+  "bucket": 2048,
+  "packed_qkv": true,
+  "p2": true,
+  "profile_passes": 5,
+  "timing_iters": 30,
+  "gpu": "NVIDIA GeForce RTX 4060 Laptop GPU",
+  "driver": "620.85.02",
+  "clocks": {
+    "sm_mhz": 2520,
+    "mem_mhz": 8001,
+    "power_limit_w": null,
+    "default_power_limit_w": 80.0
+  },
+  "power_profile": "performance",
+  "ac_online": true,
+  "git_sha": "bcacb6caa989789622b6d91605e1db9350215645",
+  "host": "victus-cachyos",
+  "torch": "2.14.1+cu130",
+  "ops": {
+    "add_rmsnorm": "ours",
+    "rope_kv_write": "ours",
+    "block_attention": "ours",
+    "silu_mul": "ours",
+    "select_commit": "ours",
+    "example_axpy": "ours"
+  },
+  "run_id": "d2b09b653cae4bbfaa0aa04bf3d99255",
+  "slurm_job_id": null
+}
