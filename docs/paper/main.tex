@@ -1,0 +1,910 @@
+\documentclass[conference]{IEEEtran}
+
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage{amsmath,amssymb}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{multirow}
+\usepackage{array}
+\usepackage{xcolor}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning,shapes.geometric,fit,backgrounds,calc}
+\usepackage{microtype}
+\usepackage{cite}
+\usepackage{url}
+\usepackage[hidelinks]{hyperref}
+\usepackage{flushend}
+
+% Color palette aligned with data figures
+\definecolor{TealMain}{HTML}{0F766E}
+\definecolor{TealLight}{HTML}{CCFBF1}
+\definecolor{BlueMain}{HTML}{2563EB}
+\definecolor{BlueLight}{HTML}{DBEAFE}
+\definecolor{PurpleMain}{HTML}{7C3AED}
+\definecolor{PurpleLight}{HTML}{EDE9FE}
+\definecolor{RedMain}{HTML}{B91C1C}
+\definecolor{RedLight}{HTML}{FEE2E2}
+\definecolor{AmberMain}{HTML}{B45309}
+\definecolor{AmberLight}{HTML}{FEF3C7}
+\definecolor{SlateDark}{HTML}{1F2937}
+\definecolor{SlateMid}{HTML}{4B5563}
+\definecolor{SlateLight}{HTML}{F3F4F6}
+
+% Highlighted notice box for pending cluster reproduction tables
+\newcommand{\todobox}[1]{%
+  \par\medskip\noindent
+  \fcolorbox{AmberMain}{AmberLight}{%
+    \parbox{\dimexpr\columnwidth-2\fboxsep-2\fboxrule\relax}{%
+      \footnotesize\textbf{\textcolor{AmberMain}{[Pending Cluster Reproduction]:}} #1%
+    }%
+  }\par\medskip
+}
+
+\begin{document}
+
+\title{Optimizing Batch-One Block-Diffusion Language Model Inference on Edge GPUs}
+
+\author{%
+\IEEEauthorblockN{Sparsh Mishra, Ayesha Shafique, M Sadman Sakib, and Munasib Ilham}
+\IEEEauthorblockA{ECE 759: High Performance Computing, University of Wisconsin--Madison, Fall 2026\\
+Email: \{spmishra, ashafique, msakib, ilham\}@wisc.edu}
+}
+
+\maketitle
+
+\begin{abstract}
+Single-user (batch-one) large language model inference on edge GPUs is fundamentally memory-bandwidth-bound: every forward pass streams the full model weights from DRAM, leaving arithmetic units largely idle. Block-diffusion language models (dLLMs) such as Fast-dLLM~v2~1.5B promise to turn that idle compute into higher throughput by unmasking several tokens per forward pass. In Hugging Face's eager PyTorch reference implementation, however, high kernel launch counts, repeated KV-cache concatenation and head duplication, explicit attention masks, and frequent host--device synchronizations erode much of this benefit. We design and implement a specialized batch-one inference engine for Fast-dLLM~v2~1.5B and its matched autoregressive twin, Qwen2.5-1.5B-Instruct, combining a static in-place KV cache, CUDA Graph capture, packed Q/K/V and MLP projections, five custom BF16 CUDA kernels (four-stage parallel token selection, split-K block-causal grouped-query attention, fused rotary embedding with KV-cache write, fused residual addition with RMSNorm, and fused SiLU-gated multiplication), and speculative commit--denoise fusion that overlaps a completed block's commit pass with the next block's first denoising step. On an NVIDIA RTX~4060 Laptop GPU (256~GB/s, BF16), our engine reduces kernel launches per pass by $5.97\times$ (1,827 to 306), lowers pass latency from 17.79~ms to 14.45~ms (leaving 93.3\% of GPU busy time in cuBLAS matrix multiplications near the 13.4~ms floor), and with speculative commit--denoise fusion reaches 148.5~tok/s on a 10-prompt GSM8K subset ($1.29\times$ over the reference) and 149.9~tok/s across GSM8K-100 ($+30.9\%$). Calibrated against CUDA \texttt{llama.cpp} (72.7~tok/s end-to-end; 75.7~tok/s synthetic) and our own autoregressive mode (76.6--76.9~tok/s), block diffusion achieves $1.94\times$ higher throughput than autoregressive decoding on structured GSM8K math (2.16~tok/pass at $\tau=0.9$) but only $+6.3\%$ on open-ended prose (1.19~tok/pass), barely clearing the 1.11--1.15~tok/pass break-even threshold. Paired McNemar tests on GSM8K-100 confirm that our kernels and speculative fusion preserve reference dLLM accuracy (60--63\% at $\tau \ge 0.8$, $p \ge 0.727$), while a statistically significant accuracy gap persists relative to Qwen2.5-1.5B-Instruct (74--76\%, $p \le 0.035$). Trace-driven modeling and measured 64-row attention costs further show that speculative two-step denoising and heuristic early-commit rules do not justify their complexity.
+\end{abstract}
+
+\begin{IEEEkeywords}
+Diffusion language models, CUDA kernels, GPU inference, roofline analysis, CUDA Graphs, grouped-query attention.
+\end{IEEEkeywords}
+
+% ============================================================================
+\section{Introduction}
+\label{sec:intro}
+
+Interactive local inference for a single user (batch size~1) on laptop and workstation GPUs is bounded by DRAM bandwidth rather than floating-point compute. An autoregressive (AR) model such as Qwen2.5-1.5B-Instruct~\cite{qwen2024qwen25,hf_qwen25_15b} contains 1.54~billion parameters ($\approx 3.09$~GB in BF16) and emits exactly one token per forward pass. On an NVIDIA RTX~4060 Laptop GPU with 256~GB/s theoretical memory bandwidth, streaming 3.09~GB of weights imposes a hard physical floor near 12.1~ms per pass, capping BF16 autoregressive generation at roughly 75--80~tok/s regardless of available tensor-core throughput. Mature C++/CUDA engines such as \texttt{llama.cpp}~\cite{gerganov2023llamacpp} already sit near this ceiling, achieving 75.7~tok/s on synthetic decoding and 72.7~tok/s end-to-end on real prompts.
+
+Block-diffusion language models (dLLMs) offer an architectural escape from the one-token-per-weight-read limit~\cite{arriola2025block,wu2025fastdllmv2}. Fast-dLLM~v2~1.5B~\cite{wu2025fastdllmv2,hf_fastdllm_v2_15b} fine-tunes the exact Qwen2.5-1.5B backbone to generate text in 32-token blocks, attending bidirectionally within the active block and causally across prior blocks. On each denoising pass, the model evaluates all $M = 32$ block positions together and commits every masked position whose confidence exceeds a threshold $\tau$. Because BF16 matrix multiplications stay memory-bandwidth-bound up to $M \approx 64$ rows on edge GPUs, evaluating 32 or 64 rows costs only 6--15\% more than evaluating a single row. Any workload that commits more than $\sim 1.15$ tokens per pass should therefore outpace autoregressive decoding.
+
+In practice, however, Hugging Face's eager PyTorch reference implementation of Fast-dLLM~v2 gives back much of that potential gain. On an RTX~4060 Laptop in its performance power mode at short context ($L \approx 130$), a reference pass takes 17.6--17.8~ms against a $\sim 13.6$~ms cuBLAS matrix-multiply floor, executing roughly 1,450 eager kernel launches per pass, rebuilding boolean attention masks on the CPU, concatenating and $6\times$-replicating the KV cache in every layer, and triggering at least five host--device synchronizations per step. Because Fast-dLLM~v2~1.5B and Qwen2.5-1.5B-Instruct share an identical 28-layer architecture and weight footprint, they provide a controlled matched pair for evaluating both system efficiency and generation quality.
+
+This study addresses three core research questions for batch-one BF16 inference on edge GPUs:
+\begin{enumerate}
+  \item \textbf{Per-pass engine overhead:} How much latency can a purpose-built driver, static KV cache, CUDA Graph execution, and custom CUDA kernels remove from the reference dLLM pass without degrading output quality?
+  \item \textbf{End-to-end speed vs.\ accuracy against AR:} Once both models run on bandwidth-saturated engines calibrated against \texttt{llama.cpp}, when does block diffusion beat autoregressive decoding, and what accuracy penalty does it incur across confidence thresholds $\tau$?
+  \item \textbf{Exploiting spare compute to reduce pass count:} Because a 64-row pass still lies near the memory-bound plateau, can speculative multi-block or multi-step decoding strategies reduce the total number of forward passes per answer?
+\end{enumerate}
+
+\textbf{Motivating Hypotheses and Pilot Findings.} Early roofline modeling and pilot measurements on the RTX~4060 Laptop motivated two hypotheses: first, that weight streaming keeps pass latency nearly flat across $M \in [1, 64]$, yielding ``free'' compute for parallel unmasking and speculative fusion; second, that software overhead accounts for the gap between the reference decoder and the DRAM floor. Our pilot also uncovered two critical constraints that guided the design. A naive custom warp-per-row weight-streaming matrix-multiply kernel dropped from 242~GB/s at $M=1$ to 24~GB/s at $M=32$, demonstrating that cuBLAS should be kept for dense linear layers. In addition, an early 22~ms/pass measurement proved to be a power-management artifact (the laptop's 45~W balanced profile downclocked memory from 8,001 to 6,001~MHz); under the 80~W performance profile, the reference already ran in 17.6~ms/pass, narrowing recoverable short-context software overhead to $\sim 19\%$ while highlighting the growing importance of custom attention at longer contexts and pass-count reduction.
+
+\textbf{Contributions.} We make four main contributions:
+\begin{itemize}
+  \item A graph-captured, static-cache batch-one inference engine supporting both Fast-dLLM~v2~1.5B and Qwen2.5-1.5B-Instruct, with a per-operator backend switch for exact ablations, packed Q/K/V and MLP weights, and graph-safe end-of-sequence detection.
+  \item Five verified custom BF16 CUDA kernels—four-stage parallel token selection with exact BF16-rounded tie-breaking, split-K block-causal grouped-query attention, and fused rotary embedding with KV-cache write, residual addition with RMSNorm, and SiLU-gated multiplication—cutting launches per pass from 1,827 to 306 and leaving 93.3\% of GPU busy time in cuBLAS.
+  \item Systematic analysis of pass-reduction strategies: verifying early end-of-sequence termination, building speculative commit--denoise fusion (90.6\% hit rate, $-5.6\%$ passes, $+6.6\%$ throughput on GSM8K-100), and proving quantitatively why speculative two-step denoising and heuristic early-commit rules are not worthwhile.
+  \item A controlled speed, accuracy, and domain-dependence evaluation spanning GSM8K-100 (hand-audited grades, 95\% Wilson intervals, paired McNemar tests), open-ended prose, CUDA \texttt{llama.cpp} calibration, Nsight Compute roofline profiling, and a self-contained Slurm reproduction kit for UW--Madison's Euler cluster.
+\end{itemize}
+
+% ============================================================================
+\section{Background}
+\label{sec:background}
+
+\subsection{Autoregressive vs.\ Block-Diffusion Language Models}
+Autoregressive transformers~\cite{vaswani2017attention} factorize text left-to-right, $p(x_{1:T}) = \prod_{t=1}^T p(x_t \mid x_{<t})$, appending one token ($M=1$) per forward pass and reusing past key and value projections in a KV cache. Discrete masked diffusion language models—including D3PM~\cite{austin2021d3pm}, MDLM~\cite{sahoo2024mdlm}, and LLaDA~\cite{nie2025llada}—instead initialize a canvas of mask tokens and unmask multiple positions per step using full bidirectional attention. Because updating any token alters representations across the entire sequence, full bidirectional diffusion precludes an exact KV cache; training-free acceleration schemes such as Fast-dLLM~v1~\cite{wu2025fastdllmv1} rely on approximate prefix/dual caches that must be refreshed periodically.
+
+Block diffusion (BD3-LM~\cite{arriola2025block}) and Fast-dLLM~v2~\cite{wu2025fastdllmv2} resolve this tension by generating in fixed blocks of $B=32$ tokens under a \emph{block-causal} attention mask: a query at absolute position $p$ attends to every key at position $j$ satisfying $\lfloor j / B \rfloor \le \lfloor p / B \rfloor$ (bidirectional inside its own 32-token block and strictly causal across earlier blocks). Once a block finishes, its keys and values never depend on later blocks and enter the KV cache permanently and exactly.
+
+\begin{table}[!t]
+\centering
+\caption{Shared Backbone Specifications of the Matched 1.5B Models~\cite{hf_qwen25_15b,hf_fastdllm_v2_15b}.}
+\label{tab:model-spec}
+\scriptsize
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{@{}ll@{}}
+\toprule
+\textbf{Parameter} & \textbf{Value} \\
+\midrule
+AR / dLLM models & Qwen2.5-1.5B-Instruct / Fast-dLLM~v2~1.5B \\
+Layers / Hidden / MLP & 28 / 1,536 / 8,960 \\
+Attention heads & 12 Q, 2 KV (GQA 6:1), $d_h = 128$ \\
+Vocabulary / Tied head & 151,936 (467~MB BF16 output head) \\
+Total BF16 weights & 1.544B params $\approx 3.087$~GB (layers: 2.620~GB) \\
+Norm / RoPE / Dtype & RMSNorm ($\varepsilon{=}10^{-6}$), RoPE ($\theta{=}10^6$), BF16 \\
+dLLM block / window & $B{=}32$ / $W{=}8$; mask 151665, EOS 151645 \\
+Decoding mode & Greedy ($T{=}0$), batch 1, no rep.\ penalty \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Table~\ref{tab:model-spec} lists the shared Qwen2.5-1.5B architecture~\cite{qwen2024qwen25}. Fast-dLLM~v2 fills each 32-token block across four left-to-right 8-slot sub-block windows. Every block after the prompt starts as $[T_0, \text{MASK}\times 31]$, where $T_0$ is seeded by the preceding block's commit pass. Each \emph{denoising pass} runs all 32 slots through the 28 layers and predicts slot $i$ from shifted output row $\max(i-1, 0)$. Every masked slot in the active 8-slot window whose BF16-rounded top-1 softmax probability strictly exceeds the BF16-rounded confidence threshold $\tau$ is committed; the single most confident masked slot (leftmost on ties) is always force-committed so every pass makes forward progress. Once all 32 slots are filled, a final \emph{commit pass} runs the completed block to store its finalized K/V into the cache and emit the next block's seed $T_0 = \arg\max(\text{logits}_{31})$. At $\tau = 1.0$, decoding emits one token per denoising pass; lower $\tau$ increases parallel commits at the risk of conditional-independence errors.
+
+\subsection{Transformer Primitives, Roofline Model, and GPU Execution}
+Both models employ four standard primitives: Grouped-Query Attention (GQA)~\cite{ainslie2023gqa} with six query heads sharing each KV head (28,672~bytes/token of BF16 KV cache across 28 layers); Rotary Position Embeddings (RoPE)~\cite{su2024roformer} in rotate-half form; Root Mean Square Layer Normalization (RMSNorm)~\cite{zhang2019rmsnorm}; and SwiGLU feed-forward layers~\cite{shazeer2020glu}. Under eager PyTorch execution, these primitives spawn dozens of tiny elementwise kernels per layer, while PyTorch's scaled dot-product attention (SDPA) with an explicit boolean block-causal mask disables flash backends and materializes $6\times$-duplicated KV tensors.
+
+The Roofline model~\cite{williams2009roofline} explains why batch-one decoding behaves so differently from batched training. A BF16 linear projection with weight matrix $W \in \mathbb{R}^{K \times N}$ acting on $M$ token rows performs $2MKN$ FLOPs while reading $2KN$ weight bytes, giving an arithmetic intensity of roughly $M$~FLOP/byte. On our RTX~4060 Laptop (256~GB/s theoretical DRAM bandwidth), the measured 28-layer cuBLAS linear floor stays nearly flat through $M = 64$ (12.58~ms at $M=1$ vs.\ 13.75~ms at $M=64$) before turning compute-bound at $M \ge 96$ (Section~\ref{sec:res-stepcost}); below that knee, pass latency is dominated by streaming 3.09~GB of weights ($\ge 12.06$~ms).
+
+CUDA Graphs~\cite{nvidia_cudagraphs} amortize CPU launch overhead by recording a static sequence of GPU kernels once and replaying it with a single host launch—reducing empty-kernel dispatch cost in our pilot from 2.04~$\mu$s to 0.49~$\mu$s per kernel. Graph capture requires fixed tensor shapes and addresses and prohibits host--device synchronizations inside the pass. On the attention side, FlashAttention~\cite{dao2022flashattention} tiles Q/K/V in on-chip SRAM with online softmax, while Flash-Decoding~\cite{dao2023flashdecoding} splits work along the KV sequence length (split-K) so batch-one decoding with only two KV heads can still saturate dozens of streaming multiprocessors (SMs).
+
+\subsection{Speculative Decoding as the Autoregressive Analogue}
+Speculative decoding~\cite{leviathan2023speculative,chen2023speculative} accelerates batch-one AR inference by using a lightweight draft model to propose $k$ tokens and verifying all $k$ in a single target-model pass, exploiting the exact same $M \le 64$ bandwidth plateau. Block-diffusion models internalize parallel multi-token drafting without an auxiliary drafter, trading exact AR distribution equivalence for native parallel unmasking. Our speculative commit--denoise fusion extends this idea inside the diffusion loop itself, using spare 64-row capacity to overlap consecutive passes while verifying exactness.
+
+% ============================================================================
+\section{System Design}
+\label{sec:design}
+
+Informed by TA proposal feedback and empirical cuBLAS measurements (Section~\ref{sec:discussion}), we reuse Hugging Face checkpoints and tokenizers for model loading and keep cuBLAS for all dense matrix multiplications. Every component specific to diffusion decoding—the decode loop, static KV cache, CUDA Graph capture, packed projections, and five custom CUDA kernels—is engineered directly in Python and C++/CUDA.
+
+\begin{figure*}[!t]
+\centering
+\resizebox{\textwidth}{!}{%
+\begin{tikzpicture}[
+  font=\footnotesize\sffamily,
+  box/.style={rectangle, rounded corners=3pt, draw=SlateDark, line width=0.75pt, align=center, inner sep=4.5pt},
+  hfbox/.style={box, fill=SlateLight, draw=SlateMid},
+  drvbox/.style={box, fill=BlueLight, draw=BlueMain},
+  passbox/.style={box, fill=PurpleLight, draw=PurpleMain},
+  kernbox/.style={box, fill=TealLight, draw=TealMain},
+  cublasbox/.style={box, fill=AmberLight, draw=AmberMain},
+  arr/.style={-{Stealth[length=2.3mm,width=1.7mm]}, line width=0.85pt, draw=SlateDark},
+  darr/.style={-{Stealth[length=2.1mm,width=1.5mm]}, line width=0.75pt, dashed, draw=SlateMid}
+]
+
+% Column 1: HF & Load-Time Packing
+\node[hfbox, minimum width=37mm, minimum height=20mm] (hf) at (0, 1.35) {%
+  \textbf{\small HF Checkpoints}\\[2pt]
+  Fast-dLLM v2 1.5B\\
+  Qwen2.5-1.5B-Instruct\\
+  Tokenizer \& BF16 weights};
+\node[hfbox, minimum width=37mm, minimum height=19mm] (pack) at (0, -1.30) {%
+  \textbf{\small Load-Time Packing}\\[2pt]
+  $W_{\text{QKV}} \in \mathbb{R}^{2048\times 1536}$\\
+  $W_{\text{GU}} \in \mathbb{R}^{17920\times 1536}$\\
+  BF16 RoPE $\cos/\sin$ tables};
+
+% Column 2: Static-Cache Driver
+\node[drvbox, minimum width=42mm, minimum height=20mm] (loop) at (4.55, 1.35) {%
+  \textbf{\small Inference Driver}\\[2pt]
+  dLLM \& AR decode loops\\
+  Prefill, 8-slot windows,\\
+  early EOS, verify/rollback};
+\node[drvbox, minimum width=42mm, minimum height=20mm] (state) at (4.55, -1.30) {%
+  \textbf{\small Device-Resident State}\\[2pt]
+  Static KV $[28,2,L_{\max},128]$\\
+  Position scalar, window,\\
+  32/64-row token \& seed};
+
+% Column 3: CUDA Graph Pool
+\node[passbox, minimum width=42mm, minimum height=10.5mm] (prefill) at (9.35, 2.05) {%
+  \textbf{Eager Prompt Prefill}\\
+  Unpacked GEMMs; GQA if $32\mid N$};
+\node[passbox, minimum width=42mm, minimum height=10.5mm] (denoise) at (9.35, 0.72) {%
+  \textbf{Denoising Graph ($M{=}32$)}\\
+  Forward + selection + EOS};
+\node[passbox, minimum width=42mm, minimum height=10.5mm] (commit) at (9.35, -0.62) {%
+  \textbf{Commit / Fused Graph}\\
+  $M{=}32$ commit or $M{=}64$ fused};
+\node[passbox, minimum width=42mm, minimum height=10.5mm] (arpass) at (9.35, -1.95) {%
+  \textbf{AR Step Graph ($M{=}1$)}\\
+  Causal ($B{=}1$), greedy argmax};
+
+% Column 4: Dispatch Header + GPU Execution
+\node[box, fill=white, draw=SlateDark, minimum width=45mm, minimum height=8.5mm] (reg) at (14.45, 2.25) {%
+  \textbf{Operator Dispatch} \;(PyTorch $\mid$ CUDA)};
+\node[kernbox, minimum width=45mm, minimum height=9.8mm] (k2) at (14.45, 1.05) {%
+  \textbf{Block-Causal GQA}\\
+  Split-K attention + combine};
+\node[kernbox, minimum width=45mm, minimum height=9.8mm] (k1) at (14.45, -0.05) {%
+  \textbf{Parallel Token Selection}\\
+  4-stage BF16-exact commit};
+\node[kernbox, minimum width=45mm, minimum height=9.8mm] (k3) at (14.45, -1.15) {%
+  \textbf{Fused Small Kernels}\\
+  RoPE+KV, Add+RMS, SiLU$\cdot$mul};
+\node[cublasbox, minimum width=45mm, minimum height=9.8mm] (cublas) at (14.45, -2.25) {%
+  \textbf{cuBLAS GEMMs (93.3\%)}\\
+  Packed QKV, $O$, GateUp, Down, Head};
+
+% Grouping boxes
+\begin{scope}[on background layer]
+  \node[draw=BlueMain, dashed, rounded corners=4pt, fill=BlueLight!22, fit=(loop)(state), inner sep=5pt, label={[font=\footnotesize\bfseries\sffamily, text=BlueMain]above:Static-Cache Driver}] {};
+  \node[draw=PurpleMain, dashed, rounded corners=4pt, fill=PurpleLight!22, fit=(prefill)(denoise)(commit)(arpass), inner sep=5pt, label={[font=\footnotesize\bfseries\sffamily, text=PurpleMain]above:CUDA Graph Pool}] {};
+  \node[draw=TealMain, dashed, rounded corners=4pt, fill=TealLight!18, fit=(reg)(k2)(k1)(k3)(cublas), inner sep=5pt, label={[font=\footnotesize\bfseries\sffamily, text=TealMain]above:GPU Execution (306 Kernels/Pass)}] {};
+\end{scope}
+
+% Main dataflow arrows
+\draw[arr] (hf) -- (pack);
+\draw[arr] (hf) -- (loop);
+\draw[arr] (pack) -- (state);
+\draw[arr] (loop) -- (state);
+
+\coordinate (mid23) at (6.95, 0);
+\draw[arr] (loop.east) -- (mid23 |- loop.east) |- (prefill.west);
+\draw[arr] (loop.east) -- (mid23 |- loop.east) |- (denoise.west);
+\draw[arr] (state.east) -- (mid23 |- state.east) |- (commit.west);
+\draw[arr] (state.east) -- (mid23 |- state.east) |- (arpass.west);
+
+\coordinate (mid34) at (11.80, 0);
+\draw[arr] (prefill.east) -- (mid34 |- prefill.east) |- (reg.west);
+\draw[arr] (denoise.east) -- (mid34 |- denoise.east) |- (k2.west);
+\draw[arr] (commit.east) -- (mid34 |- commit.east) |- (k1.west);
+\draw[arr] (arpass.east) -- (mid34 |- arpass.east) |- (cublas.west);
+\draw[arr] (mid34 |- denoise.east) |- (k3.west);
+
+% Feedback status arrow cleanly routed below all boxes
+\draw[darr] (k1.east) -- ++(4mm,0) |- ($(cublas.south)+(0,-5.5mm)$) -| node[below, font=\footnotesize, pos=0.25, fill=white, inner sep=1.5pt]{Single 4--6 integer pinned host readback (commits, window/block done, EOS flag, speculation hit)} (state.south);
+
+\end{tikzpicture}%
+}
+\caption{System architecture of the batch-one dLLM and AR inference engine. Hugging Face provides BF16 weights and tokenization; the driver owns preallocated KV storage, device-side loop state, and CUDA Graph capture across all four decode pass types. A per-operator dispatch layer switches cleanly between PyTorch reference operators and our five custom CUDA kernels while cuBLAS runs all dense linear projections.}
+\label{fig:sys-arch}
+\end{figure*}
+
+\subsection{Static KV Cache, Packed Weights, and Device-Resident State}
+Fig.~\ref{fig:sys-arch} shows the end-to-end architecture. At startup, the engine allocates one contiguous BF16 KV cache of shape $[28, 2, L_{\max}, 128]$ (default $L_{\max} = 4{,}096$, zero-initialized so unvisited slots stay finite) together with precomputed BF16 RoPE $\cos/\sin$ tables of shape $[L_{\max}, 128]$. To trim launch overhead inside the transformer block, each layer's MLP gate and up projections are concatenated once at load time into $W_{\text{GU}} \in \mathbb{R}^{17920 \times 1536}$, and its $Q$, $K$, and $V$ weights and biases are packed into $W_{\text{QKV}} \in \mathbb{R}^{2048 \times 1536}$. Packing Q/K/V removes $28 \times 2 = 56$ linear launches per pass, and strided views of the packed output retain a contiguous 128-element head dimension so downstream kernels consume them with zero copies.
+
+The static cache eliminates every per-layer cache concatenation and allocation from the reference code. During block denoising, committed slots $[0, L)$ remain read-only while each denoising pass overwrites scratch slots $[L, L+32)$ in place. Once the block is filled, the commit pass executes the same forward computation on the finalized 32 tokens and the host advances the logical committed length $L \leftarrow L + 32$. Because the starting position scalar $q_{\text{start}}$, active 8-slot window bounds, generation start index, and active token buffers all live in fixed device tensors updated before replay, tensor shapes and addresses never change across passes.
+
+\subsection{CUDA Graph Capture, Bucket-Free Attention, and EOS Safety}
+All decode passes—standard denoising ($M=32$), block commit ($M=32$), speculative fused commit--denoise ($M=64$), and autoregressive decoding ($M=1$)—are captured into a shared CUDA Graph memory pool after two side-stream warm-up passes that restore mutated buffers. Prompt prefill remains eager to accommodate arbitrary prompt lengths; when our custom attention kernel is enabled and the prefill length is a multiple of 32 (or 1), prefill executes directly through the custom kernel, otherwise falling back to PyTorch SDPA. Prefill skips the 467~MB output language-modeling head whenever the prompt length is not a multiple of 32 because those logits are never consumed.
+
+When running with PyTorch operators, the reference attention implementation scans its entire input buffer regardless of how few slots are valid. To keep the graph-captured PyTorch-operator baseline fast, the engine partitions attention cache lengths into 256-token buckets, capturing a separate graph per bucket (6 captures up to 1,024 tokens; up to 32 across 4,096 slots). Once our custom attention kernel is enabled, it bounds its own loop dynamically from device-resident $q_{\text{start}}$, allowing the driver to drop length buckets altogether and pass the full cache capacity—cutting graph captures from 6 down to 2 (or 3 with speculative fusion) for a small fixed grid-launch overhead of $+0.11\text{--}0.12$~ms/pass.
+
+End-of-sequence checking is likewise kept completely graph-safe: an on-device reduction computes the earliest committed stop-token position after the prompt and compares it against the earliest remaining mask position without dynamic shapes or host branches. Each captured pass finishes by packing four status integers (or six for speculative fusion) into a single pinned host transfer—the only host--device synchronization per pass.
+
+\subsection{Per-Operator Dispatch and Autoregressive Calibration}
+Every non-GEMM operation dispatches through an operator registry that independently toggles each of the five operators between PyTorch reference implementations and our compiled CUDA kernels. This clean seam lets us measure the exact contribution of each kernel in an incremental ablation study on identical prompts.
+
+Running the exact same engine in autoregressive mode loads Qwen2.5-1.5B-Instruct, sets block size $B = 1$, captures single-row ($M=1$) greedy decode passes evaluating only the final output row, and reuses the same static KV cache and custom kernels. Comparing this mode against CUDA \texttt{llama.cpp} independently verifies that our engine approaches hardware bandwidth limits on identical BF16 weights.
+
+\begin{figure*}[!t]
+\centering
+\resizebox{\textwidth}{!}{%
+\begin{tikzpicture}[
+  font=\footnotesize\sffamily,
+  slot/.style={rectangle, draw=SlateDark, line width=0.55pt, minimum width=6.8mm, minimum height=6.5mm, inner sep=1pt, font=\footnotesize\sffamily},
+  comm/.style={slot, fill=BlueLight},
+  mask/.style={slot, fill=SlateLight, text=SlateMid},
+  winseg/.style={rectangle, draw=SlateDark, line width=0.55pt, fill=SlateLight, text=SlateMid, minimum width=13.5mm, minimum height=6.5mm, inner sep=1pt, font=\footnotesize\sffamily},
+  seed/.style={slot, fill=AmberLight},
+  spec/.style={slot, fill=TealLight},
+  winbox/.style={rectangle, rounded corners=2pt, draw=PurpleMain, line width=0.85pt, dashed},
+  arr/.style={-{Stealth[length=2.1mm,width=1.5mm]}, line width=0.8pt, draw=SlateDark}
+]
+
+% Top row: Standard Block-Diffusion Denoise + Commit
+\node[font=\footnotesize\bfseries\sffamily, anchor=west, text=SlateDark] at (0, 2.65) {(a) Standard Block-Diffusion Cycle (Block $b$: 32 slots across four 8-slot windows; $S$ denoising passes + 1 commit pass)};
+
+\node[rectangle, draw=SlateDark, fill=SlateLight, minimum width=21mm, minimum height=6.8mm, anchor=west] (pref1) at (0, 1.90) {Prefix $[0, L)$};
+
+\node[seed, right=2.5mm of pref1] (s0) {$T_0$};
+\node[comm, right=0pt of s0] (s1) {$t_1$};
+\node[comm, right=0pt of s1] (s2) {$t_2$};
+\node[mask, right=0pt of s2] (s3) {M};
+\node[winseg, right=1.5pt of s3] (w1) {Win 1};
+\node[winseg, right=0pt of w1] (w2) {Win 2};
+\node[winseg, right=0pt of w2] (w3) {Win 3};
+\node[winbox, fit=(s0)(s3), inner sep=2pt] (w0box) {};
+\node[font=\scriptsize\sffamily, text=PurpleMain, below=1.5mm of w0box] {Active Win 0 $[0,8)$};
+\node[font=\scriptsize\sffamily, text=SlateMid, below=2.0mm of w2] {3 masked 8-slot windows};
+
+\node[rectangle, rounded corners=3pt, draw=BlueMain, fill=BlueLight, right=4.5mm of w3, minimum width=34mm, minimum height=10.5mm, align=center] (den1) {\textbf{Denoise ($M{=}32$)}\\Scratch KV $[L,L{+}32)$\\Commit if $p>\tau$ or max};
+\node[rectangle, rounded corners=3pt, draw=PurpleMain, fill=PurpleLight, right=5mm of den1, minimum width=34mm, minimum height=10.5mm, align=center] (com1) {\textbf{Commit ($M{=}32$)}\\Final KV $[L,L{+}32)$\\$L \leftarrow L{+}32$, emit $T_0^{\text{next}}$};
+
+\draw[arr] (w3.east) -- (den1.west);
+\draw[arr] (den1.south west) ++(8mm,0) to[out=-120,in=-60,looseness=0.55] node[below, font=\scriptsize, inner sep=1.5pt]{repeat until block full} ($(den1.south east)+(-6mm,0)$);
+\draw[arr] (den1.east) -- (com1.west);
+
+% Divider
+\draw[draw=SlateMid!40, line width=0.55pt] (0, 0.55) -- (17.5, 0.55);
+
+% Bottom row: Speculative Commit-Denoise Fusion
+\node[font=\footnotesize\bfseries\sffamily, anchor=west, text=TealMain] at (0, 0.22) {(b) Speculative Commit--Denoise Fusion (Single $M=64$ CUDA Graph Pass)};
+
+\node[rectangle, draw=SlateDark, fill=SlateLight, minimum width=21mm, minimum height=6.8mm, anchor=west] (pref2) at (0, -0.50) {Prefix $[0, L)$};
+\node[rectangle, draw=BlueMain, fill=BlueLight, right=2.5mm of pref2, minimum width=33mm, minimum height=6.8mm, align=center] (blkB) {Finalized Block $b$ (32)};
+\node[seed, right=0pt of blkB, minimum width=9mm, minimum height=6.8mm] (tg) {$\hat{T}_0$};
+\node[spec, right=0pt of tg, minimum width=31mm, minimum height=6.8mm, align=center] (blkB1) {Block $b{+}1$: 31 masks};
+
+\draw[line width=0.75pt, BlueMain, {Stealth[length=1.8mm]}-{Stealth[length=1.8mm]}]
+  (pref2.south west |- 0,-1.05) -- node[below, font=\scriptsize, text=BlueMain]{Block $b$ sees $[0, L{+}32)$ only (exact KV \& $T_0^{\text{act}}$)} (blkB.south east |- 0,-1.05);
+\draw[line width=0.75pt, TealMain, {Stealth[length=1.8mm]}-{Stealth[length=1.8mm]}]
+  (pref2.south west |- 0,-1.60) -- node[below, font=\scriptsize, text=TealMain]{Block $b{+}1$ sees $[0, L{+}64)$ (reads Block $b$'s fresh KV in same pass)} (blkB1.south east |- 0,-1.60);
+
+\node[rectangle, rounded corners=3pt, draw=TealMain, fill=TealLight, right=5mm of blkB1, minimum width=33mm, minimum height=11mm, align=center] (ver) {\textbf{Verify $T_0^{\text{act}} == \hat{T}_0$?}\\$T_0^{\text{act}} = \arg\max(\text{logits}_{31})$};
+\node[rectangle, rounded corners=3pt, draw=TealMain, fill=white, right=5mm of ver, yshift=3.8mm, minimum width=34mm, minimum height=6.8mm, align=center] (hit) {\textbf{\textcolor{TealMain}{Hit (90.6\%):}} keep Win 0};
+\node[rectangle, rounded corners=3pt, draw=RedMain, fill=RedLight!50, right=5mm of ver, yshift=-4.0mm, minimum width=34mm, minimum height=6.8mm, align=center] (miss) {\textbf{\textcolor{RedMain}{Miss:}} overwrite $[L{+}32, L{+}64)$};
+
+\draw[arr] (blkB1.east) -- (ver.west);
+\draw[arr, draw=TealMain] (ver.east) -- ++(2mm,0) |- (hit.west);
+\draw[arr, draw=RedMain] (ver.east) -- ++(2mm,0) |- (miss.west);
+
+\end{tikzpicture}%
+}
+\caption{Block-diffusion decode cycle and speculative commit--denoise fusion. (a) Standard decoding overwrites scratch KV slots $[L, L+32)$ across four 8-slot windows until full, then runs a separate commit pass to store final K/V and emit $T_0^{\text{next}}$. (b) Speculative fusion predicts $\hat{T}_0$ from the final denoising pass's row-31 logits and executes both blocks in one $M=64$ graph pass. Block-causal attention isolates Block~$b$ from speculative slots so its committed K/V and true seed $T_0^{\text{act}}$ are identical on hit or miss.}
+\label{fig:decode-fusion}
+\end{figure*}
+
+% ============================================================================
+\section{Custom CUDA Kernels and Decoding Algorithms}
+\label{sec:kernels}
+
+All five custom kernels uphold three design invariants: (1) full CUDA Graph compatibility (device-resident positions and window bounds, capacity-fixed grids, no host synchronization), (2) acceptance of strided outer dimensions with contiguous inner dimensions, and (3) exact adherence to the reference decoder's BF16 rounding points so threshold decisions agree.
+
+\subsection{Parallel Token-Selection Kernel}
+The reference selection routine computes a full BF16 softmax over all $V = 151{,}936$ vocabulary entries, gathers top probabilities, masks unmasked slots, and applies boolean scatter—triggering multiple host synchronizations and unnecessary global writes. Matching its exact output requires reproducing two subtle BF16 rounding rules: first, the chosen token is the \emph{smallest vocabulary index} whose BF16-rounded probability equals the BF16-rounded maximum probability (not raw logit argmax, because nearby logits can round to the same BF16 probability); second, the commit test uses a strict inequality against the BF16-rounded threshold ($p_{\text{bf16}} > \tau_{\text{bf16}}$, so for $\tau = 0.9$, $\tau_{\text{bf16}} = 0.8984375$ and the smallest passing probability is $0.90234375$).
+
+\begin{figure}[!t]
+\centering
+\resizebox{\columnwidth}{!}{%
+\begin{tikzpicture}[
+  font=\scriptsize\sffamily,
+  stage/.style={rectangle, rounded corners=3pt, draw=TealMain, fill=TealLight!70, line width=0.7pt, align=center, inner sep=3.5pt, minimum width=76mm},
+  arr/.style={-{Stealth[length=2mm,width=1.4mm]}, line width=0.75pt, draw=SlateDark}
+]
+\node[stage] (s1) {\textbf{Pass 1: Chunk Partial Reduction} \quad grid $(38, 8)$, 256 threads/block\\
+Each block scans $C{=}4{,}096$ BF16 logits (16/thread) for 1 of $\le 8$ window rows;\\
+computes chunk max $m_{r,c}$ and $\Sigma_{r,c} = \sum \exp(l_i - m_{r,c})$ in FP32.};
+
+\node[stage, below=3.5mm of s1, fill=BlueLight!70, draw=BlueMain] (s2) {\textbf{Pass 2: Row Merge} \quad grid $(8)$, 32 threads/block\\
+One warp per row merges 38 chunks via warp-shuffle rescaling:\\
+$m_r = \max_c m_{r,c}$, \quad $S_r = \sum_c \Sigma_{r,c}\exp(m_{r,c} - m_r)$.};
+
+\node[stage, below=3.5mm of s2] (s3) {\textbf{Pass 3: Pruned Candidate Search} \quad grid $(38, 8)$, 256 threads/block\\
+\textbf{Pruning:} skip chunk $c$ if $\mathrm{bf16}(\exp(m_{r,c}-m_r)/S_r) < \mathrm{bf16}(1/S_r)$.\\
+Surviving chunks find minimum index $i$ matching $\mathrm{bf16}(1/S_r)$.};
+
+\node[stage, below=3.5mm of s3, fill=PurpleLight!70, draw=PurpleMain] (s4) {\textbf{Pass 4: Warp-Parallel Commit} \quad grid $(1)$, 32 threads/block\\
+One warp covers 32 block slots: computes $p_i{=}\mathrm{bf16}(1/S_k)$, finds leftmost\\
+forced slot via warp ballot/first-set-bit, updates tokens and 3-int status.};
+
+\draw[arr] (s1) -- (s2);
+\draw[arr] (s2) -- (s3);
+\draw[arr] (s3) -- (s4);
+\end{tikzpicture}%
+}
+\caption{Four-stage parallel token-selection pipeline. Evaluating only the at most 8 active window rows reduces logits traffic $4\times$ (9.7~MB $\to$ 2.4~MB), and monotonicity-preserving chunk pruning skips chunks whose maximum cannot tie the global maximum while keeping exact BF16 rounded tie-breaking.}
+\label{fig:sel-stages}
+\end{figure}
+
+Our parallel selection kernel (Fig.~\ref{fig:sel-stages}) reads only the at most 8 shifted logits rows corresponding to the active window ($\approx 2.43$~MB instead of 9.72~MB across 32 rows), split into 38 chunks of $C = 4{,}096$ entries:
+\begin{enumerate}
+  \item \textbf{Chunk partial reduction} (grid $(38, 8)$, 256 threads): each thread registers 16 BF16 logits, reduces the chunk maximum $m_{r,c}$ via warp shuffles and shared memory, and accumulates $\Sigma_{r,c} = \sum \exp(l_i - m_{r,c})$ in FP32.
+  \item \textbf{Row merge} (grid $(8)$, 32 threads): one warp per row combines the 38 chunk statistics via online-softmax rescaling to yield global $(m_r, S_r)$, giving top probability $p_{\max} = \mathrm{bf16}(1/S_r)$ without materializing a probability matrix.
+  \item \textbf{Pruned candidate search} (grid $(38, 8)$, 256 threads): by monotonicity of $\exp$ and round-to-nearest-even BF16 conversion, any chunk whose local maximum satisfies $\mathrm{bf16}(\exp(m_{r,c}-m_r)/S_r) < \mathrm{bf16}(1/S_r)$ cannot contain a tying index and exits immediately. Surviving chunks scan for the smallest matching index.
+  \item \textbf{Warp-parallel commit} (grid $(1)$, 32 threads): one warp maps lane $i \in [0,31]$ to block slot $i$, finds the highest eligible confidence via warp shuffle, locates the leftmost tying slot via warp ballot and first-set-bit intrinsics, writes committed guesses into the device token buffer, and records committed count plus window/block completion flags via population count and ballot masks.
+\end{enumerate}
+
+We also tested a fused three-stage variant that absorbed row merging redundantly into every candidate block to eliminate one kernel launch. Under CUDA Graph replay on an RTX~3090, the three-stage version ran in 18.43~$\mu$s median (18.43--20.48~$\mu$s across three repeats) versus 17.41~$\mu$s for the four-stage pipeline ($+5.9\%$), because redundant cross-chunk reductions outweighed the tiny saved graph launch. We kept the four-stage pipeline.
+
+\subsection{Block-Causal Grouped-Query Attention Kernel}
+Hugging Face's attention path concatenates the KV cache, expands 2 KV heads to 12 ($6\times$ duplication), and runs masked SDPA—incurring roughly $15\times$ the logical KV memory traffic and reaching 10.6~ms/pass at $L = 4{,}096$. Our custom kernel computes FP32-accumulated online softmax directly over the static KV cache using the implicit visibility limit
+\begin{equation}
+  \mathrm{visible\_end}(p) = \min\!\big(q_{\text{start}} + M,\ (\lfloor p / B \rfloor + 1) B,\ L_{\max}\big),
+  \label{eq:vis-end}
+\end{equation}
+where $B = 32$ enforces block-causal diffusion attention and $B = 1$ yields standard causal AR attention. We engineered three progressive designs:
+\begin{itemize}
+  \item \textbf{Per-head baseline:} One 128-thread block per $(\text{row}, \text{head})$ iterating over visible keys; simple and exact, but reads each KV head $6\times$ with uncoalesced key loads.
+  \item \textbf{Shared K/V-tile design:} One 256-thread (8-warp) block per $(\text{KV head}, \text{tile of } R \text{ query rows})$. All $6R$ query vectors share 32-key tiles of $K$ and $V$ loaded once into shared memory using coalesced 16-byte vector loads, zero-filling positions at or past $\mathrm{tile\_end}$ so stale cache slots are never read. Shared $K$ rows are padded to stride $128 + 2 = 130$ BF16 elements (65 32-bit words) to eliminate shared-memory bank conflicts when lane $j$ scores key $j$, and queries stay in BF16 in shared memory (outperforming FP32 by halving broadcast traffic). At batch size~1 with only 2 KV heads, however, this design launches only 2--32 blocks, leaving SMs underutilized at long contexts.
+  \item \textbf{Split-K design with combine kernel:} Following Flash-Decoding~\cite{dao2023flashdecoding}, we add a third grid dimension partitioning keys into chunks of $C_k = 64$ with $R = 8$ query rows per tile (chosen from a sweep over $C_k \in \{64..512\} \times R \in \{2..16\}$; each of the 8 warps holds $N_Q = 6R/8 = 6$ query vectors). To stay CUDA-Graph-safe across changing contexts, the launch grid $(2, M/R, \lceil L_{\max}/C_k \rceil)$ is sized solely from static cache capacity $L_{\max}$, and blocks whose chunk begins at or past $\mathrm{tile\_end}$ return immediately before any barrier. Active blocks emit FP32 partial outputs and softmax statistics $(m_c, l_c)$, and a dedicated combine kernel (128 threads, one warp per $(\text{row}, \text{head})$) rescales visible chunks by $w_c = \exp(m_c - m)$ (guarding $m_c = -\infty \Rightarrow w_c = 0$ against $\infty - \infty$ NaNs) and rounds once to BF16 (Fig.~\ref{fig:attn-tiling}).
+\end{itemize}
+
+\begin{figure}[!t]
+\centering
+\resizebox{\columnwidth}{!}{%
+\begin{tikzpicture}[
+  font=\scriptsize\sffamily,
+  box/.style={rectangle, rounded corners=2pt, draw=SlateDark, line width=0.6pt, align=center, inner sep=3pt},
+  arr/.style={-{Stealth[length=1.8mm,width=1.4mm]}, line width=0.7pt, draw=SlateDark}
+]
+\node[font=\scriptsize\bfseries, anchor=west] at (0, 2.55) {Static KV Cache $[2, L_{\max}, 128]$ (2 KV heads; chunk $C_k{=}64$ keys)};
+\node[box, fill=BlueLight, minimum width=13mm, minimum height=5.5mm, anchor=west] (c0) at (0, 2.0) {Chk 0};
+\node[box, fill=BlueLight, right=1pt of c0, minimum width=13mm, minimum height=5.5mm] (c1) {Chk 1};
+\node[box, fill=TealLight, right=1pt of c1, minimum width=13mm, minimum height=5.5mm] (c2) {Chk $k$};
+\node[box, fill=SlateLight, right=1pt of c2, minimum width=18mm, minimum height=5.5mm, text=SlateMid] (c3) {Past tile end};
+\node[box, fill=SlateLight, right=1pt of c3, minimum width=13mm, minimum height=5.5mm, text=SlateMid] (c4) {Early exit};
+
+\node[box, fill=TealLight!70, draw=TealMain, below=5mm of c1, xshift=4mm, minimum width=46mm, minimum height=12mm] (pblk) {\textbf{Kernel A: Split-K Partial Attention}\\
+Grid $(2,\ M/8,\ \lceil L_{\max}/64\rceil)$, 256 threads (8 warps)\\
+6 Q-heads $\times$ 8 rows = 48 Q-vecs share 32-key SMEM tiles\\
+($K$ padded to 130 BF16); outputs FP32 $(o_c, m_c, l_c)$};
+
+\draw[arr, dashed, draw=SlateMid] (c4.south) -- ++(0,-5.5mm) node[below, font=\scriptsize, text=SlateMid, align=center]{No sync,\\early return};
+
+\node[box, fill=PurpleLight!70, draw=PurpleMain, below=5mm of pblk, minimum width=58mm, minimum height=10mm] (comb) {\textbf{Kernel B: Split-K Combine Reduction} \quad Grid $(\lceil 12M/4 \rceil)$, 128 threads\\
+1 warp per $(\text{row}, \text{head})$ rescales visible chunks $0..\text{n\_chunks}{-}1$:\\
+$m = \max_c m_c,\ \ o = \big(\sum_c e^{m_c-m} o_c\big) / \big(\sum_c e^{m_c-m} l_c\big) \to \text{BF16}$};
+
+\draw[arr] (c0.south) -- (pblk.north -| c0.south);
+\draw[arr] (c1.south) -- (pblk.north -| c1.south);
+\draw[arr] (c2.south) -- (pblk.north -| c2.south);
+\draw[arr] (pblk.south) -- (comb.north);
+\end{tikzpicture}%
+}
+\caption{Graph-safe split-K block-causal GQA kernel. Sizing the launch grid from static cache capacity $L_{\max}$ preserves graph invariance across changing contexts, while early-exiting chunks past the visible prefix keeps executed work proportional to valid context length $L$.}
+\label{fig:attn-tiling}
+\end{figure}
+
+\subsection{Fused Pointwise and Normalization Kernels}
+Each pass invokes 57 RMSNorms, 28 rotary embeddings with KV writes, and 28 SwiGLU activations. Fusing these collapses hundreds of PyTorch launches into three compact kernels per layer:
+\begin{itemize}
+  \item \textbf{RoPE with KV-cache write:} Launches one $64 \times 16$ thread block per query row. Thread $(d, y)$ processes rotate-half pair $(d, d+64)$: $y \in [0, 11]$ rotates query head $y$ in place (loading both halves before writing), $y \in \{12, 13\}$ rotates key head $y-12$ directly into cache slot $q_{\text{start}} + r$, and $y \in \{14, 15\}$ copies value head $y-14$ unchanged. Each product is rounded to BF16 before addition to match the reference bit-for-bit.
+  \item \textbf{Residual add with RMSNorm:} Launches one 256-thread block per row. On 16-byte-aligned tensors, 192 threads each load 8 BF16 elements via a single 128-bit transaction, add the residual update in place with BF16 rounding before squaring, reduce sum-of-squares in FP32 via warp shuffles and shared memory, compute inverse root-mean-square, cast normalized outputs to BF16, and multiply by the BF16 weight. It also supports a missing addend for layer~0's input norm and includes a scalar fallback for unaligned strides.
+  \item \textbf{SiLU-gated multiply:} Streams packed gate-and-up activations of width 17,920 using 128-bit vectorized loads (128 threads/block, 8 BF16 values/thread), rounds $\mathrm{SiLU}(g) = g / (1 + e^{-g})$ to BF16, and multiplies by the up-projection half in BF16.
+\end{itemize}
+
+\subsection{Pass-Reduction Decoding Strategies}
+Beyond making each forward pass faster, we investigated four algorithmic ways to execute fewer passes per answer:
+
+\textbf{Early End-of-Sequence Termination.} As soon as a generated end-of-sequence token is committed with no unresolved mask preceding it, decoding stops immediately—skipping remaining 8-slot windows in the final block and its commit pass. Because Hugging Face's single-sequence generator already terminates early (unlike batched evaluation scripts), this rule ensures faithful behavior matching rather than a speedup stacked atop the reference; we isolate its standalone impact by comparing against a finish-the-block ablation.
+
+\textbf{Speculative Commit--Denoise Fusion.} Every completed 32-token block normally requires a standalone commit pass to write finalized K/V into the cache and yield the next block's seed token $T_0$. With speculative commit--denoise fusion (Algorithm~1 and Fig.~\ref{fig:decode-fusion}b), the block's final denoising pass records a predicted seed $\hat{T}_0 = \arg\max(\text{logits}_{31})$. Whenever another block fits in the budget and static cache, a single $M=64$ CUDA Graph pass evaluates the finalized block concatenated with $[\hat{T}_0, \text{MASK}\times 31]$. By block-causal attention (Eq.~\ref{eq:vis-end}), rows $0..31$ see only $[0, L+32)$ and are completely isolated from speculative rows $32..63$; thus block~$b$'s committed K/V and true seed $T_0^{\text{act}}$ are bitwise identical whether speculation hits or misses. Rows $32..63$ attend to $[0, L+64)$—consuming block~$b$'s fresh K/V within the same forward pass—and immediately run parallel selection on window~0. On a hit ($T_0^{\text{act}} == \hat{T}_0$), block $b+1$ starts already primed (skipping window~0 if complete, or stopping at once if EOS resolved); on a miss, speculative cache slots $[L+32, L+64)$ are simply overwritten by block $b+1$'s first normal denoising pass without repeating the commit.
+
+\begin{figure}[!t]
+\centering
+\fbox{\parbox{\dimexpr\columnwidth-2\fboxsep-2\fboxrule\relax}{
+\footnotesize
+\textbf{Algorithm 1: Speculative Commit--Denoise Fusion ($M = 64$)}\vspace{2pt}\hrule\vspace{3pt}
+\scriptsize\sffamily
+\begin{tabular}{@{}r@{\;\;}p{0.89\columnwidth}@{}}
+1: & \textbf{Input:} Finalized block $b$ (32 tokens), predicted seed $\hat{T}_0$ from final denoising pass, committed cache length $L$, threshold $\tau$. \\
+2: & Pack 64-row input: $[\text{block } b \mid \hat{T}_0,\ \text{MASK}\times 31]$. \\
+3: & Replay captured $M{=}64$ forward pass at position $L \to \text{logits}_{0..63}$. \\
+4: & $T_0^{\text{act}} \leftarrow \arg\max(\text{logits}_{31})$ \hfill \textit{(isolated from rows 32..63)} \\
+5: & $\text{commit\_eos} \leftarrow (T_0^{\text{act}} == \text{EOS})$; \quad $\text{hit} \leftarrow (T_0^{\text{act}} == \hat{T}_0)$. \\
+6: & Run parallel selection on $\text{logits}_{32..63}$, window $[0,8)$, threshold $\tau$. \\
+7: & Check on-device EOS readiness on speculative block $b{+}1$. \\
+8: & Copy 6 status flags to host; append $T_0^{\text{act}}$; $L \leftarrow L + 32$. \\
+9: & \textbf{if} $\text{commit\_eos}$ \textbf{then break}. \\
+10: & \textbf{if} $\text{hit}$ \textbf{then} \\
+11: & \quad \textbf{if} $\text{early\_stop} \land \text{next\_eos}$ \textbf{then} emit block $b{+}1$; \textbf{break}. \\
+12: & \quad Prime block $b{+}1$ with rows $32..63$; skip window 0 if filled. \\
+13: & \textbf{else} \textit{(miss: slots $[L, L{+}32)$ overwritten on next pass)} \\
+14: & \quad Start block $b{+}1$ cleanly at window 0 with $T_0^{\text{act}}$. \\
+\end{tabular}
+}}
+\end{figure}
+
+\textbf{Speculative Two-Step Denoising (Analytical Evaluation).} An ambitious alternative is to pack denoising step $t$ and a predicted step $t+1$ of the \emph{same} block into one $M=64$ pass, keeping step $t+1$'s result whenever step $t$'s actual commit set matches the prediction. Because this applies only on a fraction $f$ of passes (after a window's first step) with exact-match hit rate $h$ and fractional 64-row latency penalty $c(L) = \mathrm{ms}_{64}(L)/\mathrm{ms}_{32}(L) - 1$, its theoretical speedup ceiling—before subtracting extra two-branch attention, dual scratch K/V copies, and verification—is
+\begin{equation}
+  S_{\text{pipe}}^{\max}(L) = \frac{1 + h \cdot f}{1 + f \cdot c(L)}.
+  \label{eq:pipe-bound}
+\end{equation}
+Unlike commit--denoise fusion (two consecutive blocks at positions $[L, L+64)$), two-step denoising places both 32-row halves at identical positions $[L, L+32)$ with isolated intra-block branches, demanding a dedicated two-branch attention kernel and dual scratch KV buffers. Section~\ref{sec:res-strategies} shows that measured $c(L)$ and trace hit rates argue cleanly against building it.
+
+\textbf{Heuristic Early-Commit Rules.} We also implemented two approximate commit rules added on top of standard $\tau=0.9$ decoding: \emph{look-ahead unmasking} (committing masked positions beyond the active 8-slot window above a stricter threshold $\tau_2 \in \{0.90, 0.98\}$) and \emph{stability-based committing} (committing active-window positions whose top guess stayed identical across two consecutive passes above a relaxed threshold $\in \{0.5, 0.8\}$). Because approximate rules alter model trajectories, we evaluated them directly on GSM8K-100 against simply lowering $\tau$.
+
+% ============================================================================
+\section{Experimental Methodology}
+\label{sec:method}
+
+\subsection{Hardware Platforms and Measurement Hygiene}
+All primary engine, ablation, throughput-grid, step-cost, \texttt{llama.cpp}, and Nsight Compute measurements were run sequentially on one unloaded \textbf{NVIDIA GeForce RTX~4060 Laptop GPU} (Ada Lovelace \texttt{sm\_89}, 24~SMs, 8~GB GDDR6, 128-bit bus, 256~GB/s theoretical peak, driver 620.85.02, PyTorch 2.14.1+cu130, \texttt{transformers} 4.53.x). Standalone selection and fused-operator microbenchmarks and Nsight profiles were also gathered on an \textbf{RTX~3090} (Ampere \texttt{sm\_86}, 82~SMs, 24~GB, 936~GB/s, WSL2, Nsight Compute 2025.4.1). Initial reference threshold sweeps, trace dumps, and heuristic commit-rule evaluations ran on UW--Madison's Euler cluster (\textbf{NVIDIA RTX~4000 Ada Generation}, \texttt{sm\_89}, 20~GB, $\sim 280$~GB/s; jobs landing on the lower-TDP SFF Ada variant were rerun for uniform timing).
+
+Because laptop thermal and power policies can skew timings by over 20\% (Section~\ref{sec:intro}), every RTX~4060 run enforces strict controls: AC mains connected, system power profile locked to performance (80~W cap), SM and memory clocks recorded in per-run metadata sidecars (uniformly 2,505--2,535~MHz SM and 8,001~MHz memory across all runs), a 1-second active GPU warm-up prior to microbenchmark timing, medians over $\ge 20\text{--}30$ CUDA-event samples under CUDA Graph replay for operator and step-cost benchmarks, and medians (with min--max ranges) over 3 fresh subprocesses for end-to-end ablations and throughput grids.
+
+\subsection{Workloads, Accuracy Protocol, and Calibration}
+\textbf{GSM8K-100.} We evaluate accuracy on a fixed random subset of 100 problems from the GSM8K test split~\cite{cobbe2021gsm8k} (sampled with seed 759) at batch size~1 and a 512-token generation budget (fixing batch size is critical because the reference dLLM's accuracy varies with batch size). Both models receive identical user prompts wrapped in their respective chat templates. Only generated text past the prompt is graded, extracting the first number after \texttt{\#\#\#\#} or the final number when absent. Because Qwen2.5-1.5B-Instruct emits \texttt{\#\#\#\#} in only 23/100 responses (versus 49--61/100 for Fast-dLLM~v2), we manually audited every suspicious answer—wrong-graded outputs containing the gold number and right-graded outputs lacking a final answer phrase—producing 12 deterministic grade corrections (11 formatting false negatives and 1 looping false positive) applied identically across all runs. We report 95\% Wilson score confidence intervals~\cite{wilson1927probable} and exact two-sided McNemar tests~\cite{mcnemar1947note} on paired discordant counts.
+
+\textbf{Throughput Suites and Open-Ended Prose.} End-to-end ablation and throughput-grid sweeps use the first 10 GSM8K-100 problems and a 10-prompt non-math prose suite (technical explanations, summaries, checklists, and email drafting) at a 512-token cap. Token counts run through the first stop token for every engine; throughput divides total generated tokens by end-to-end wall time (prefill plus decode).
+
+\textbf{Autoregressive Calibration (\texttt{llama.cpp}).} To ensure a strong AR baseline, we built CUDA \texttt{llama.cpp} (flash attention enabled, all layers offloaded to GPU) running an unquantized BF16 GGUF conversion of Qwen2.5-1.5B-Instruct, measuring both synthetic 128-token generation (\texttt{tg128}, 5 repeats) and greedy single-turn end-to-end throughput on the exact same 10 GSM8K and 10 prose prompts.
+
+\subsection{Three-Layer Correctness Verification}
+Custom kernels and packed matrix multiplications accumulate BF16 sums in a different order than eager PyTorch, which can flip an occasional 1-ULP threshold boundary or near-tied logit and cascade downstream. We therefore verify correctness at three levels: (1) unit and reference-tensor tests covering 27 real-model activation cases, random/strided/boundary shapes, and 322 passing automated tests (including bitwise verification of speculative commit--denoise cache isolation on misses); (2) a same-state first-divergence replay check confirming that every first divergence originates from a 1-ULP threshold or logit near-tie rather than stale cache reads or graph aliasing (with stale cache slots bitwise identical and eager matching graph replay); and (3) paired GSM8K-100 McNemar tests confirming statistically indistinguishable task accuracy across every kernel combination.
+
+% ============================================================================
+\section{Experimental Results}
+\label{sec:results}
+
+\subsection{Cumulative Engine Optimization Ablation}
+\label{sec:res-waterfall}
+Fig.~\ref{fig:waterfall} and Table~\ref{tab:waterfall} track end-to-end pass latency and throughput across 10 fixed GSM8K prompts ($\tau=0.9$, $N=3$ fresh repeats, capacity 1,024) on the RTX~4060 Laptop as each optimization is enabled. Moving from Hugging Face's eager decoder (17.79~ms/pass, 115.4~tok/s) to our graph-captured engine with PyTorch operators and 256-token length buckets trims 0.87~ms/pass (16.92~ms/pass, 121.3~tok/s) with bit-identical token outputs (all 1,885 tokens matched). Enabling our custom CUDA kernels steadily strips out the remaining software overhead: parallel selection plus SiLU-gated multiply saves 0.31~ms/pass (16.61~ms), RoPE with KV write saves 0.61~ms/pass (16.00~ms), split-K block-causal GQA saves 0.77~ms/pass with buckets (15.23~ms) or 0.66~ms/pass when dropping length buckets (15.34~ms, cutting graph captures from 6 to 2), residual add with RMSNorm saves 0.70~ms/pass (14.64~ms), and packed Q/K/V projection trims the final 0.19~ms/pass to reach \textbf{14.45~ms/pass (140.5~tok/s, $1.22\times$)}—beating our 14.5~ms/pass target.
+
+\begin{figure*}[!t]
+\centering
+\includegraphics[width=0.98\textwidth]{figures/final-waterfall.pdf}
+\caption{Cumulative optimization progression on the RTX~4060 Laptop (10 GSM8K prompts, $\tau=0.9$, BF16, median and min--max range of 3 fresh processes). Custom CUDA kernels, packed projections, and CUDA Graphs lower per-pass latency from 17.79~ms to 14.45~ms; adding speculative commit--denoise fusion cuts passes from 917 to 861, reaching 148.5~tok/s ($1.29\times$ over HF Reference and $1.94\times$ over our AR mode).}
+\label{fig:waterfall}
+\end{figure*}
+
+\begin{table*}[!t]
+\centering
+\caption{Cumulative Optimization Progression on RTX~4060 Laptop (10 GSM8K Prompts, $\tau=0.9$, Capacity 1,024, $N=3$ Repeats, 2520/8001~MHz).}
+\label{tab:waterfall}
+\footnotesize
+\setlength{\tabcolsep}{4.5pt}
+\begin{tabular}{@{}lrrrrrc@{}}
+\toprule
+\textbf{Engine Configuration} & \textbf{Tokens} & \textbf{Passes} & \textbf{Captures} & \textbf{Median ms/pass (min--max)} & \textbf{Median tok/s (min--max)} & \textbf{Speedup} \\
+\midrule
+HF Reference (eager, dynamic KV) & 1,885 & 918 & --- & 17.79 (17.76--17.90) & 115.4 (114.7--115.6) & 1.00$\times$ \\
+Static KV + CUDA Graphs (PyTorch ops) & 1,885 & 918 & 6 & 16.92 (16.92--16.94) & 121.3 (121.2--121.4) & 1.05$\times$ \\
+\quad + Parallel selection + SiLU-gated multiply & 1,885 & 918 & 6 & 16.61 (16.60--16.71) & 123.6 (122.9--123.7) & 1.07$\times$ \\
+\quad + RoPE with KV-cache write & 1,885 & 918 & 6 & 16.00 (16.00--16.00) & 128.3 (128.3--128.3) & 1.11$\times$ \\
+\quad + Split-K GQA attention (256-tok buckets) & 1,880 & 929 & 6 & 15.23 (15.22--15.23) & 132.9 (132.9--133.0) & 1.15$\times$ \\
+\quad + Split-K GQA attention (no buckets) & 1,880 & 929 & 2 & 15.34 (15.34--15.34) & 131.9 (131.9--132.0) & 1.14$\times$ \\
+\quad + Residual add \& RMSNorm (all 5 kernels) & 1,865 & 939 & 2 & 14.64 (14.64--14.64) & 135.6 (135.6--135.7) & 1.17$\times$ \\
+\quad + Packed Q/K/V projection & 1,861 & 917 & 2 & \textbf{14.45} (14.44--14.45) & 140.5 (140.5--140.5) & 1.22$\times$ \\
+\textbf{+ Speculative Commit--Denoise Fusion (Full)} & \textbf{1,856} & \textbf{861} & \textbf{3} & 14.51 (14.51--14.52) & \textbf{148.5} (148.5--148.6) & \textbf{1.29$\times$} \\
+\bottomrule
+\end{tabular}
+\end{table*}
+
+Adding speculative commit--denoise fusion lifts average pass time slightly to 14.51~ms/pass (from one 64-row fused pass per block), yet eliminates 56 forward passes ($917 \to 861$, $-6.1\%$), raising end-to-end throughput to \textbf{148.5~tok/s ($1.29\times$ over the reference)}. At capacity 4,096, dropping 256-token length buckets incurs the same $+0.12$~ms/pass trade-off (15.24 vs.\ 15.36~ms/pass) while avoiding up to 32 separate graph captures and warm-up stalls across long generations.
+
+\subsection{Per-Pass Kernel Profile and Launch Counts}
+\label{sec:res-profile}
+Fig.~\ref{fig:profile-kernels} and Table~\ref{tab:profile-engine} decompose a single CUDA-Graph-replayed $M=32$ forward pass measured with PyTorch's profiler. Replacing PyTorch operators with our five custom kernels cuts kernel launches per pass from 1,827 to 418, and packing Q/K/V removes 56 additional linear launches plus supporting tensor glue to reach \textbf{306 kernels per pass ($5.97\times$ reduction)}. Non-GEMM glue (dtype casts, copies, and elementwise overhead) collapses $98\times$ from 2.256~ms to 0.023~ms. In the final engine at $L=128$, cuBLAS matrix multiplications account for \textbf{13.389~ms (93.3\%)} of the 14.352~ms GPU busy time—sitting right at the $\sim 13.31\text{--}13.57$~ms cuBLAS floor.
+
+\begin{figure*}[!t]
+\centering
+\includegraphics[width=0.95\textwidth]{figures/profile-kernels.pdf}
+\caption{Single-pass CUDA Graph profile on the RTX~4060 Laptop ($M=32$, capacity 1,024). Left: kernel launches drop $5.97\times$ from 1,827 (PyTorch operators) to 306 (all 5 CUDA kernels plus packed Q/K/V). Right: GPU time breakdown shows non-GEMM glue collapsing from 2.256~ms to 0.023~ms, leaving 93.3\% of pass time in cuBLAS.}
+\label{fig:profile-kernels}
+\end{figure*}
+
+\begin{table}[!t]
+\centering
+\caption{Single-Pass GPU Time Breakdown ($M=32$, Capacity 1,024, RTX~4060 Laptop).}
+\label{tab:profile-engine}
+\scriptsize
+\setlength{\tabcolsep}{3.0pt}
+\begin{tabular}{@{}lrrrrrr@{}}
+\toprule
+\textbf{Configuration ($L$)} & \textbf{Med.} & \textbf{Kernels} & \textbf{GEMM} & \textbf{Attn} & \textbf{Fused} & \textbf{Other} \\
+ & \textbf{(ms)} & \textbf{/pass} & \textbf{(ms)} & \textbf{(ms)} & \textbf{(ms)} & \textbf{(ms)} \\
+\midrule
+PyTorch ops (128) & 16.735 & 1,827 & 13.853 & 0.422 & 0.374 & 2.256 \\
+5 CUDA kernels (128) & 14.533 & 418 & 13.600 & 0.679 & 0.265 & 0.023 \\
+\textbf{5 Kernels+QKV (128)} & \textbf{14.326} & \textbf{306} & \textbf{13.389} & \textbf{0.680} & \textbf{0.266} & \textbf{0.023} \\
+\midrule
+PyTorch ops (512) & 17.469 & 1,827 & 14.020 & 0.785 & 0.376 & 2.465 \\
+5 CUDA kernels (512) & 15.083 & 418 & 13.705 & 1.123 & 0.266 & 0.023 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Nsight Compute Kernel Roofline Analysis}
+\label{sec:res-ncu}
+Table~\ref{tab:ncu} summarizes hardware performance counters collected with NVIDIA Nsight Compute~\cite{nvidia_nsight_compute} on the RTX~4060 Laptop across all five custom kernels. Two distinct hardware regimes appear:
+\begin{itemize}
+  \item \textbf{Split-K attention main vs.\ combine kernels:} Under cold-L2 profiling at $L=1{,}024$ and $L=4{,}096$, the partial attention stage is compute- and shared-memory-latency-bound: SM throughput reaches 56.2--63.2\% while DRAM utilization sits at just 6.5--6.9\% (16.7--17.6~GB/s), with an 86.4--88.5\% L2 hit rate and 30.8\% achieved occupancy (capped at 33.3\% theoretical by 124 registers/thread). Conversely, the split-K combine stage streams FP32 partials with low arithmetic intensity and saturates \textbf{80.9--91.1\% of peak DRAM bandwidth} (206.3--232.8~GB/s).
+  \item \textbf{Parallel selection and fused pointwise/norm kernels:} Because batch-one activation tensors stay L2-resident (95--99\% L2 hit rates) and complete in 1.89--6.75~$\mu$s, these kernels are latency- and launch-bound rather than DRAM-bound. Their end-to-end benefit comes from eliminating hundreds of separate PyTorch launches and host syncs.
+\end{itemize}
+On the higher-bandwidth RTX~3090 (936~GB/s peak), standalone CUDA Graph microbenchmarks measured a $7.61\times$ speedup for our parallel selection kernel over PyTorch (17.41 vs.\ 132.53~$\mu$s), $1.14\text{--}1.34\times$ for SiLU-gated multiply ($M=32,64$; up to 449.9~GB/s effective), and $1.11\text{--}2.02\times$ for residual add with RMSNorm ($M=1,32,64$). Nsight Compute on the RTX~3090 further confirmed that the chunk-reduction pass of selection reaches 301~GB/s DRAM read throughput, while candidate-search DRAM reads are $15.6\times$ lower (0.16~MB vs.\ 2.54~MB), consistent with chunk pruning and L2 caching (without an unpruned control isolating the two effects).
+
+\begin{table}[!t]
+\centering
+\caption{Nsight Compute Hardware Counters on RTX~4060 Laptop ($M=32$).}
+\label{tab:ncu}
+\scriptsize
+\setlength{\tabcolsep}{2.6pt}
+\begin{tabular}{@{}lrrrrrr@{}}
+\toprule
+\textbf{Kernel (Condition)} & \textbf{Dur.} & \textbf{SM} & \textbf{DRAM} & \textbf{L2 Hit} & \textbf{Occ.} & \textbf{Regs} \\
+ & \textbf{($\mu$s)} & \textbf{(\%)} & \textbf{(\%)} & \textbf{(\%)} & \textbf{(\%)} & \textbf{/thr} \\
+\midrule
+Split-K attn main (cold $L{=}1024$) & 74.53 & 56.2 & 6.9 & 86.4 & --- & 124 \\
+Split-K combine (cold $L{=}1024$) & 15.55 & 8.8 & \textbf{80.9} & 7.8 & --- & 40 \\
+Split-K attn main (cold $L{=}4096$) & 259.39 & 63.2 & 6.5 & 88.5 & --- & 124 \\
+Split-K combine (cold $L{=}4096$) & 54.94 & 7.9 & \textbf{91.1} & 3.8 & --- & 40 \\
+\midrule
+Selection: partial (warm) & 6.75 & 52.0 & 0.6 & 99.1 & 84.5 & 39 \\
+Selection: merge (warm) & 1.89 & 0.3 & 0.4 & 32.7 & 1.9 & 31 \\
+Selection: candidate (warm) & 5.28 & 17.1 & 0.0 & 74.2 & 57.6 & 28 \\
+Selection: commit (warm) & 2.30 & 0.1 & 0.0 & 28.3 & 2.1 & 39 \\
+\midrule
+Residual add + RMSNorm (warm) & 2.14 & 9.0 & 0.0 & 95.3 & 20.1 & 25 \\
+RoPE + KV-cache write (warm) & 2.62 & 16.4 & 1.6 & 95.4 & 56.5 & 20 \\
+SiLU-gated multiply (warm) & 3.17 & 40.4 & 5.2 & 98.6 & 67.6 & 25 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Block-Causal Attention Context-Length Scaling}
+\label{sec:res-attn}
+Fig.~\ref{fig:attn-sweep} sweeps per-layer attention latency under CUDA Graph replay across valid KV lengths $L \in \{128, 256, 512, 1024, 2048, 4096\}$ and query rows $M \in \{1, 32, 64\}$ (capacity 4,096). At $M=1$ (AR mode), our split-K GQA kernel outperforms the HF concat+repeat-KV+masked SDPA path by $2.6\times$ at $L=128$ (0.0102 vs.\ 0.0266~ms/layer) and $10.5\times$ at $L=4{,}096$ (0.0297 vs.\ 0.3113~ms/layer), even beating unmasked SDPA (0.0679~ms) by eliminating $6\times$ KV head replication. At $M=32$ (standard block diffusion), our kernel beats the HF path at every context length, reaching 0.2386 vs.\ 0.3776~ms/layer at $L=4{,}096$ (saving $\sim 3.89$~ms across 28 layers). At $M=64$ (speculative fused passes), our kernel wins at $L=128$ (0.0265 vs.\ 0.0317~ms) and $L=256$ (0.0409 vs.\ 0.0440~ms) before crossing above the HF path at $L \ge 512$ (0.0684 vs.\ 0.0676~ms at $512$; 0.4595 vs.\ 0.3922~ms at $4{,}096$), because doubling the row-tile grid dimension from 4 to 8 nearly doubles split-K partial writes and reductions without tensor-core matrix instructions.
+
+\begin{figure*}[!t]
+\centering
+\includegraphics[width=0.98\textwidth]{figures/attention-sweep-4060.pdf}
+\caption{Per-layer attention latency vs.\ valid KV cache length $L$ on RTX~4060 Laptop (CUDA Graph replay, capacity 4,096, $B=32$). Our split-K GQA kernel beats the HF concat+repeat-KV+masked SDPA path across all $L$ for $M=1$ and $M=32$, and crosses over at $L \ge 512$ for $M=64$.}
+\label{fig:attn-sweep}
+\end{figure*}
+
+\subsection{Step-Cost Scaling and Break-Even Analysis}
+\label{sec:res-stepcost}
+Fig.~\ref{fig:step-cost} sweeps full graph-replayed pass latency and the 28-layer cuBLAS linear floor across $M \in \{1, 2, 4, 8, 16, 32, 48, 64, 96, 128, 192, 256\}$ at $L=128$ and $L=512$ (median of 30 replays, 2,535/8,001~MHz). Confirming the roofline prediction, the cuBLAS floor stays nearly flat across $M=1..64$: 12.58~ms ($M=1$), 13.31~ms ($M=32$, $+5.8\%$), and 13.75~ms ($M=64$, $+9.3\%$), before rising steeply past the compute knee at $M \ge 96$ to 15.88~ms ($M=128$) and 28.60~ms ($M=256$). Full passes at $L=128$ track closely: 12.93~ms ($M=1$), 14.33~ms ($M=32$), 14.93~ms ($M=64$), 18.29~ms ($M=128$), and 33.57~ms ($M=256$). Even with twice as many query rows, $M=32$ with our custom GQA kernel (14.89~ms at $L=512$) runs faster than $M=16$ with PyTorch SDPA (15.34~ms).
+
+The ratio $\mathrm{ms}(M)/\mathrm{ms}(1)$ defines the exact break-even tokens per pass required for block diffusion to match AR throughput. At $M=32$, break-even is \textbf{1.108~tok/pass} at $L=128$ and \textbf{1.149~tok/pass} at $L=512$. As Fig.~\ref{fig:step-cost} (right) overlays, realized $\tau=0.9$ acceptance on GSM8K (2.16~tok/pass) clears break-even by nearly $2\times$, whereas open-ended prose (1.19~tok/pass) sits barely above break-even at $M=32$ and falls into a net loss past $M \ge 48$.
+
+\begin{figure*}[!t]
+\centering
+\includegraphics[width=0.98\textwidth]{figures/step-cost-4060.pdf}
+\caption{Step-cost scaling and break-even analysis on RTX~4060 Laptop ($M=1..256$, capacity 1,024). Left: full-pass latency tracks the memory-bound cuBLAS plateau through $M=64$ before hitting the compute knee at $M \ge 96$. Right: break-even ratio $\mathrm{ms}(M)/\mathrm{ms}(1)$ vs.\ realized $\tau=0.9$ acceptance on GSM8K (2.16~tok/pass) and prose (1.19~tok/pass).}
+\label{fig:step-cost}
+\end{figure*}
+
+\subsection{Throughput Grid and \texttt{llama.cpp} Calibration}
+\label{sec:res-grid}
+Fig.~\ref{fig:grid} and Table~\ref{tab:grid} compare Fast-dLLM~v2 and Qwen2.5-1.5B-Instruct across both HF Reference and our engine on GSM8K math and open-ended prose ($N=3$ repeats), calibrated against CUDA \texttt{llama.cpp}. Three conclusions emerge:
+\begin{enumerate}
+  \item \textbf{Autoregressive calibration validates engine efficiency:} CUDA \texttt{llama.cpp} measures 75.70~tok/s on synthetic decoding (6,180.8~tok/s prefill) and 72.66/72.60~tok/s end-to-end on the real GSM8K and prose prompts (73.76/73.64~tok/s decode). Our graph-captured AR mode reaches \textbf{76.60~tok/s} (GSM8K, 13.06~ms/pass) and \textbf{76.93~tok/s} (prose, 13.00~ms/pass)—matching synthetic \texttt{llama.cpp} and edging past real-prompt \texttt{llama.cpp} by $+5.4\text{--}6.0\%$, confirming that our engine saturates hardware bandwidth.
+  \item \textbf{Strong domain dependence:} At $\tau=0.9$, structured GSM8K math achieves 2.16~tok/pass (89.7\% speculative commit--denoise hit rate), yielding \textbf{148.46~tok/s}—\textbf{$1.94\times$} our AR engine and \textbf{$2.04\times$} \texttt{llama.cpp} end-to-end (rising to 214.53~tok/s at $\tau=0.7$, 3.13~tok/pass). On open-ended prose, higher token entropy cuts acceptance to 1.19~tok/pass (67.0\% hit rate), yielding \textbf{81.77~tok/s}—only \textbf{$+6.3\%$} over our AR engine (and 98.03~tok/s at $\tau=0.7$, 1.42~tok/pass).
+  \item \textbf{Autoregressive wins when parallelism is off ($\tau=1.0$):} At $\tau=1.0$ ($\approx 1.02$~tok/pass with speculative fusion), our AR engine (76.6--76.9~tok/s) beats our dLLM engine (70.0--70.6~tok/s) on both suites because an $M=32$ pass costs $\sim 1.5$~ms more than an $M=1$ pass.
+\end{enumerate}
+
+\begin{figure*}[!t]
+\centering
+\includegraphics[width=0.98\textwidth]{figures/grid-4060.pdf}
+\caption{End-to-end throughput grid on RTX~4060 Laptop across GSM8K math (left) and open-ended prose (right), comparing HF Reference, our full engine, and CUDA \texttt{llama.cpp} BF16 baselines. Numbers in parentheses indicate tokens emitted per pass.}
+\label{fig:grid}
+\end{figure*}
+
+\begin{table*}[!t]
+\centering
+\caption{End-to-End Throughput Grid on RTX~4060 Laptop (10 Prompts/Suite, BF16, Max 512 New Tokens, Median of $N=3$ Repeats).}
+\label{tab:grid}
+\footnotesize
+\begin{tabular}{@{}llrrrrrrrr@{}}
+\toprule
+& & \multicolumn{4}{c}{\textbf{GSM8K Math (10 prompts)}} & \multicolumn{4}{c}{\textbf{Open-Ended Prose (10 prompts)}} \\
+\cmidrule(lr){3-6} \cmidrule(lr){7-10}
+\textbf{Model / Engine} & $\tau$ & \textbf{tok/pass} & \textbf{ms/pass} & \textbf{tok/s} & \textbf{Fusion hit} & \textbf{tok/pass} & \textbf{ms/pass} & \textbf{tok/s} & \textbf{Fusion hit} \\
+\midrule
+dLLM HF Ref & 1.0 & 0.994 & 17.78 & 55.87 & --- & 0.996 & 17.93 & 55.54 & --- \\
+dLLM HF Ref & 0.9 & 2.053 & 17.80 & 115.33 & --- & 1.165 & 17.87 & 65.17 & --- \\
+dLLM HF Ref & 0.7 & 2.908 & 17.88 & 162.62 & --- & 1.358 & 17.88 & 75.96 & --- \\
+\midrule
+dLLM Ours (Full + Fusion) & 1.0 & 1.021 & 14.47 & 70.55 & 92.9\% & 1.017 & 14.53 & 70.01 & 64.2\% \\
+\textbf{dLLM Ours (Full + Fusion)} & \textbf{0.9} & \textbf{2.156} & \textbf{14.52} & \textbf{148.46} & \textbf{89.7\%} & \textbf{1.189} & \textbf{14.54} & \textbf{81.77} & \textbf{67.0\%} \\
+dLLM Ours (Full + Fusion) & 0.7 & 3.129 & 14.59 & 214.53 & 94.1\% & 1.424 & 14.53 & 98.03 & 67.6\% \\
+\midrule
+AR HF Ref & --- & 1.000 & 15.77 & 63.41 & --- & 1.000 & 15.69 & 63.74 & --- \\
+\textbf{AR Ours (5 Kernels + QKV)} & --- & \textbf{1.000} & \textbf{13.06} & \textbf{76.60} & --- & \textbf{1.000} & \textbf{13.00} & \textbf{76.93} & --- \\
+CUDA \texttt{llama.cpp} BF16 (e2e) & --- & 1.000 & --- & 72.66 & --- & 1.000 & --- & 72.60 & --- \\
+\bottomrule
+\end{tabular}
+\end{table*}
+
+\subsection{GSM8K-100 Accuracy and Speed--Accuracy Frontier}
+\label{sec:res-acc}
+Fig.~\ref{fig:pareto} and Table~\ref{tab:gsm8k100} report full GSM8K-100 accuracy (with 95\% Wilson intervals and paired McNemar $p$-values) alongside end-to-end throughput on the RTX~4060 Laptop:
+\begin{itemize}
+  \item \textbf{Zero accuracy loss from custom kernels or speculative fusion:} Despite minor BF16 rounding perturbations (43--44/100 exact token matches), paired grade agreement matches the reference across every setting. Our full dLLM engine scores 63/100 ($\tau=1.0$), 60/100 ($\tau=0.9$, $p=1.000$ vs.\ HF Reference 61/100), and 63/100 ($\tau=0.8$, $p=0.727$) while scaling from 70.5 to 149.9 to 173.9~tok/s. Our AR mode scores 76/100 at 76.8~tok/s versus AR HF Reference's 74/100 at 64.3~tok/s ($p=0.727$; 71 both right, 5 ours-only, 3 reference-only).
+  \item \textbf{Sweet spot at $\tau = 0.8$:} Lowering $\tau$ from 1.0 to 0.8 accelerates our dLLM engine by $2.47\times$ (70.5 $\to$ 173.9~tok/s) with no accuracy drop (63/100 at both). Below $\tau=0.8$, parallel-independence errors accumulate, dropping accuracy to 55/100 at $\tau=0.7$ (201.5~tok/s) and down to 40/100 at $\tau=0.5$ in our Euler reference sweep.
+  \item \textbf{Statistically significant model-level gap vs.\ AR:} Qwen2.5-1.5B-Instruct AR outperforms Fast-dLLM~v2 at every threshold—including $\tau=1.0$ (74--76\% vs.\ 61--63\%, $p \le 0.035$ on RTX~4060; 79\% vs.\ 65\%, $p=0.016$ on Euler RTX~4000 Ada). Because $\tau=1.0$ commits one token per pass, this 11--14 percentage-point gap (11--13 points at $\tau=1.0$ on RTX~4060; 14 points on Euler) reflects the block-diffusion fine-tuning itself rather than parallel unmasking.
+\end{itemize}
+
+\begin{figure*}[!t]
+\centering
+\includegraphics[width=0.76\textwidth]{figures/speed-vs-accuracy-4060.pdf}
+\caption{Speed vs.\ accuracy Pareto frontier on GSM8K-100 (RTX~4060 Laptop, BF16, 95\% Wilson CIs). Our engine shifts the dLLM curve rightward by $+27\text{--}34\%$ with unchanged accuracy, while AR remains in a statistically higher accuracy tier.}
+\label{fig:pareto}
+\end{figure*}
+
+\begin{table*}[!t]
+\centering
+\caption{Full GSM8K-100 Paired Accuracy and End-to-End Throughput on RTX~4060 Laptop (Hand-Audited, Max 512 New Tokens).}
+\label{tab:gsm8k100}
+\footnotesize
+\setlength{\tabcolsep}{4.0pt}
+\begin{tabular}{@{}lrrrrrrrr@{}}
+\toprule
+\textbf{Model \& Backend} & $\tau$ & \textbf{Acc. (95\% Wilson CI)} & \textbf{$p$ vs.\ dLLM Ref} & \textbf{$p$ vs.\ AR Ref} & \textbf{Tokens} & \textbf{Passes} & \textbf{tok/pass} & \textbf{tok/s} \\
+\midrule
+AR HF Reference & --- & 74/100 (64.6--81.6\%) & 0.011 & 1.000 & 24,442 & 24,342$^*$ & 1.004 & 64.29 \\
+\textbf{AR Ours (5 Kernels + Packed QKV)} & --- & \textbf{76/100} (66.8--83.3\%) & 0.004 & 0.727 & 24,767 & 24,667$^*$ & 1.004 & \textbf{76.79} \\
+\midrule
+dLLM HF Reference & 1.0 & 61/100 (51.2--70.0\%) & 1.000 & 0.015 & 21,760 & 21,783 & 0.999 & 55.62 \\
+dLLM HF Reference & 0.9 & 61/100 (51.2--70.0\%) & 1.000 & 0.011 & 21,404 & 10,352 & 2.068 & 114.58 \\
+dLLM HF Reference & 0.8 & 62/100 (52.2--70.9\%) & 1.000 & 0.023 & 20,975 & 8,865 & 2.366 & 131.02 \\
+dLLM HF Reference & 0.7 & 60/100 (50.2--69.1\%) & 1.000 & 0.009 & 21,349 & 7,799 & 2.737 & 150.91 \\
+\midrule
+dLLM Ours (5 Kernels + QKV, no fusion) & 0.9 & 59/100 (49.2--68.1\%) & 0.688 & 0.007 & 21,003 & 10,226 & 2.054 & 140.64 \\
+dLLM Ours (Full + Commit--Denoise) & 1.0 & 63/100 (53.2--71.8\%) & 0.727 & 0.035 & 21,357 & 20,768 & 1.028 & 70.49 \\
+\textbf{dLLM Ours (Full + Commit--Denoise)} & \textbf{0.9} & \textbf{60/100} (50.2--69.1\%) & \textbf{1.000} & 0.007 & 21,260 & \textbf{9,656} & 2.202 & \textbf{149.93} \\
+\textbf{dLLM Ours (Full + Commit--Denoise)} & \textbf{0.8} & \textbf{63/100} (53.2--71.8\%) & \textbf{0.727} & 0.035 & 21,216 & \textbf{8,283} & 2.561 & \textbf{173.90} \\
+dLLM Ours (Full + Commit--Denoise) & 0.7 & 55/100 (45.2--64.4\%) & 0.263 & 0.001 & 21,434 & 7,198 & 2.978 & 201.50 \\
+\bottomrule
+\multicolumn{9}{@{}l}{\scriptsize $^*$AR pass counts exclude prompt prefill; end-to-end throughput (\texttt{tok/s}) includes both prefill and decode wall time.}
+\end{tabular}
+\end{table*}
+
+\textbf{Heuristic Early-Commit Rules (Euler Reference Evaluation).} Fig.~\ref{fig:commit-rules} compares four approximate commit rules added to $\tau=0.9$ on GSM8K-100 (Euler RTX~4000 Ada, reference decoder). Look-ahead ($>0.98$ or $>0.90$) and stable-guess ($>0.8$) trim passes by 5--14\% (104 $\to$ 89--99 passes/problem) without statistically significant accuracy change (62--65\% vs.\ 61\%, $p \ge 0.219$), while aggressive stable-guess ($>0.5$) saves 27\% of passes at a steep 16-point accuracy drop (45\%, $p = 0.002$). Crucially, simply lowering the plain confidence threshold to $\tau=0.8$ achieves the exact same 89 passes/problem at 63\% accuracy with zero extra mechanism, so we did not adopt heuristic commit rules in the engine.
+
+\begin{figure}[!t]
+\centering
+\includegraphics[width=\columnwidth]{figures/commit-rules.pdf}
+\caption{Heuristic early-commit rules added to $\tau=0.9$ versus plain threshold sweeps on GSM8K-100 (Euler RTX~4000 Ada, reference decoder). Look-ahead $>0.9$ ties plain $\tau=0.8$ (89 passes/problem) without advancing the Pareto frontier.}
+\label{fig:commit-rules}
+\end{figure}
+
+\subsection{Pass-Reduction Strategies: Realized Gains and Analytical Limits}
+\label{sec:res-strategies}
+Fig.~\ref{fig:strategies} summarizes our evaluation of early EOS termination, speculative commit--denoise fusion, and speculative two-step denoising.
+
+\textbf{Early End-of-Sequence Termination.} Against an artificial finish-the-block baseline across 10 GSM8K prompts ($\tau=0.9$, $N=3$), early EOS termination removes 109 of 1,026 passes ($-10.6\%$, reducing denoise+commit passes from 948+68 to 849+58) and increases throughput from 125.57 to 140.46~tok/s ($+11.9\%$) with 100\% bitwise-identical outputs. Because Hugging Face's single-sequence decoder already stops early, this confirms faithful behavior rather than an additional gain over the reference.
+
+\textbf{Speculative Commit--Denoise Fusion.} Offline 30-problem traces predicted a 92.6\% seed-token hit rate at $\tau=0.9$ (175/189) and 91.7\% at $\tau=0.7$ (176/192), easily exceeding our 70\% viability bar. In live execution across GSM8K-100, fusion hits on \textbf{598/660 attempts (90.6\%)} at $\tau=0.9$, cutting passes from 10,226 to 9,656 ($-5.57\%$), lowering total wall time from 149.34 to 141.80~s ($-5.05\%$), and raising throughput from 140.64 to \textbf{149.93~tok/s ($+6.61\%$)} with unchanged accuracy (60/100, paired McNemar $p=1.000$ vs.\ both HF Reference and our engine without fusion). At $\tau=0.7$, fusion hits on 598/671 attempts (89.1\%), cutting passes 7,803 $\to$ 7,198 ($-7.75\%$) and lifting throughput 185.71 $\to$ 201.50~tok/s ($+8.50\%$, $p=0.688$). Even at $L=2{,}048$ where a 64-row pass costs $+4.35$~ms ($+24.45\%$) more than a 32-row pass, fusion pays that extra cost only once per 32-token block and still nets $+11.77\text{--}12.36$~ms saved per attempt across $L=128..2{,}048$.
+
+\begin{figure*}[!t]
+\centering
+\includegraphics[width=0.98\textwidth]{figures/decoding-strategies.pdf}
+\caption{Pass-reduction strategies on RTX~4060 Laptop. Left: early EOS termination (vs.\ finishing the final block) and speculative commit--denoise fusion across 10 GSM8K prompts. Right: upper-bound speedup $(1+hf)/(1+fc(L))$ for speculative two-step denoising eroded by measured 64-row pass cost $c(L)$.}
+\label{fig:strategies}
+\end{figure*}
+
+\textbf{Why We Dropped Speculative Two-Step Denoising.} On the same 30-problem traces, the strongest next-step commit predictor (predicting only the single highest-confidence remaining masked slot; multi-slot and rising-confidence heuristics failed to improve accuracy by more than one point) achieved exact-set hit rates of $h = 47.3\%$ ($f = 67.0\%$ applicable passes) at $\tau=0.9$ and $h = 35.5\%$ ($f = 56.1\%$, below our 40\% viability bar) at $\tau=0.7$. Replacing the GEMM-only $c = 2.2\%$ estimate with measured full-pass 64-row overhead $c(L)$ on our engine ($+4.29\%$ at $L=128$, $+10.10\%$ at $L=512$, $+15.48\%$ at $L=1{,}024$, $+24.45\%$ at $L=2{,}048$) lowers Eq.~\eqref{eq:pipe-bound}'s ceiling at $\tau=0.9$ from \textbf{$1.28\times$} ($L=128$) down to \textbf{$1.23\times$} ($L=512$), \textbf{$1.19\times$} ($L=1{,}024$), and \textbf{$1.13\times$} ($L=2{,}048$)—and at $\tau=0.7$ from $1.17\times$ to $1.05\times$. Because these ceilings exclude the unmodeled costs of a dedicated two-branch attention kernel, dual scratch KV buffers, and branch verification—while lowering $\tau$ from 0.9 to 0.8 already removes 14\% of passes at unchanged accuracy—we left speculative two-step denoising unimplemented.
+
+\subsection{Reproduction on the Euler Cluster (RTX~4000 Ada)}
+\label{sec:res-euler}
+
+\todobox{Two of the four cluster benchmark jobs have finished (the automated test suite and the seeded GSM8K subset, below). The engine ablation and the throughput grid are still running; replace the \texttt{TBD} cells in Tables~\ref{tab:euler-waterfall} and~\ref{tab:euler-grid} when their results arrive.}
+
+Following TA guidance to provide reproducible cluster results alongside laptop measurements, we built a self-contained suite of six Slurm batch jobs tailored to Euler's 45-minute \texttt{instruction} partition limit (each job budgeted to 30~minutes, loading CUDA 13.0.0 with system GCC 14.3.1, isolating per-job CUDA extension compilation in node-local scratch, and loading checkpoints offline):
+\begin{itemize}
+  \item \textbf{Environment setup:} installs the locked Python 3.12 environment, caches both model checkpoints, unpacks reference test tensors, compiles all five CUDA kernels, and runs an offline smoke test (8~min 14~s measured on a cold node).
+  \item \textbf{Automated test suite:} executes all 322 CPU and GPU correctness tests, including all 27 real-model activation cases (4~min 12~s measured).
+  \item \textbf{Kernel microbenchmarks:} runs CUDA-Graph operator comparisons against PyTorch and the full $L=128..4{,}096$ block-causal attention sweep ($\sim 3\text{--}4$~min).
+  \item \textbf{Engine ablation and step cost:} reproduces the cumulative optimization progression on 10 GSM8K prompts and the $M=1..256$ step-cost sweep ($\sim 14\text{--}17$~min).
+  \item \textbf{Seeded GSM8K subset:} evaluates a deterministic 50-problem subset of GSM8K-100 across both models and both engines with paired McNemar agreement (12~min 22~s measured).
+  \item \textbf{Throughput grid:} reproduces the GSM8K and open-ended prose throughput grid across thresholds ($\sim 15\text{--}19$~min).
+\end{itemize}
+
+\textbf{Correctness on a second GPU.} The full test suite passed on an \textbf{RTX~4000 Ada Generation} (Slurm job 145859, commit \texttt{11617c9}): all 322 tests passed in 4~min 7~s, with all 27 real-model activation cases extracted and none skipped. Every custom kernel therefore matches its PyTorch oracle within the contract tolerances on a second Ada GPU with a different SM count, clock range, and memory system than the laptop.
+
+\textbf{Seeded GSM8K subset.} Table~\ref{tab:euler-subset} reports a 50-problem subset drawn from GSM8K-100 with seed 759 ($\tau=0.9$, 512-token budget, job 145777), which landed on the 70~W \textbf{RTX~4000 SFF Ada}. Accuracy uses the same hand-grade table as the laptop runs; this run added two entries for engine answers that state the correct result in their final sentence but were misread by the automatic extractor. The cluster reproduces the laptop's three findings. First, our engines do not change accuracy: both paired comparisons against the Hugging Face reference give McNemar $p = 1.000$ with only one or two discordant problems in each direction, even though only 22/50 (dLLM) and 24/50 (AR) generations match the reference token for token. Second, our engine accelerates both models: diffusion decoding rises from 114.6 to 153.2~tok/s ($1.34\times$, versus $1.31\times$ on the laptop at the same $\tau$), and autoregressive decoding from 65.2 to 79.8~tok/s ($1.22\times$). The engine runs recorded lower SM clocks (1710--1725~MHz) than the reference runs (2070--2100~MHz), so these ratios are, if anything, conservative. Third, the diffusion model trades accuracy for speed: at $\tau=0.9$ our dLLM engine is $1.92\times$ faster than our AR engine but 7 points less accurate (56\% vs.\ 70\%; $p=0.092$, 3 vs.\ 10 discordant problems). At $n=50$ the gap does not reach significance, but its direction matches the 13--16-point gap measured at the same $\tau$ on all 100 problems on the laptop (61\% vs.\ 74\% for the references, 60\% vs.\ 76\% for our engines).
+
+\begin{table}[!t]
+\centering
+\caption{Euler RTX~4000 SFF Ada, seeded 50-problem GSM8K subset ($\tau=0.9$, job 145777). Accuracy with 95\% Wilson intervals; McNemar $p$ is paired against the same model's Hugging Face reference.}
+\label{tab:euler-subset}
+\scriptsize
+\setlength{\tabcolsep}{3.0pt}
+\begin{tabular}{@{}lrlrrr@{}}
+\toprule
+\textbf{Model / Engine} & \textbf{Correct} & \textbf{Acc.\ (95\% CI)} & \textbf{tok/pass} & \textbf{tok/s} & \textbf{$p$ vs.\ Ref} \\
+\midrule
+dLLM HF Ref    & 29/50 & 58\% (44--71) & 2.05 & 114.6 & --- \\
+dLLM Ours (Full) & 28/50 & 56\% (42--69) & 2.15 & 153.2 & 1.000 \\
+AR HF Ref      & 36/50 & 72\% (58--83) & 1.00 & 65.2 & --- \\
+AR Ours (5 Kernels) & 35/50 & 70\% (56--81) & 1.00 & 79.8 & 1.000 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{table}[!t]
+\centering
+\caption{[Stub] Euler RTX~4000 Ada Cumulative Engine Progression (10 GSM8K Prompts, $\tau=0.9$).}
+\label{tab:euler-waterfall}
+\scriptsize
+\setlength{\tabcolsep}{3.5pt}
+\begin{tabular}{@{}lrrrr@{}}
+\toprule
+\textbf{Engine Configuration} & \textbf{Passes} & \textbf{ms/pass} & \textbf{tok/s} & \textbf{Speedup} \\
+\midrule
+HF Reference (eager, dynamic KV) & TBD & TBD & TBD & 1.00$\times$ \\
+Static KV + Graphs (PyTorch ops) & TBD & TBD & TBD & TBD \\
++ Parallel selection + SiLU-mul & TBD & TBD & TBD & TBD \\
++ RoPE with KV-cache write & TBD & TBD & TBD & TBD \\
++ Split-K GQA (no buckets) & TBD & TBD & TBD & TBD \\
++ Add \& RMSNorm (5 kernels) & TBD & TBD & TBD & TBD \\
++ Packed Q/K/V projection & TBD & TBD & TBD & TBD \\
++ Speculative Commit--Denoise & TBD & TBD & TBD & TBD \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{table}[!t]
+\centering
+\caption{[Stub] Euler RTX~4000 Ada Throughput Grid (GSM8K and open-ended prose prompts).}
+\label{tab:euler-grid}
+\scriptsize
+\setlength{\tabcolsep}{3.5pt}
+\begin{tabular}{@{}llrrrr@{}}
+\toprule
+\textbf{Model / Engine} & $\tau$ & \textbf{GSM8K} & \textbf{GSM8K} & \textbf{Prose} & \textbf{Prose} \\
+ & & \textbf{tok/s} & \textbf{tok/pass} & \textbf{tok/s} & \textbf{tok/pass} \\
+\midrule
+dLLM HF Ref & 0.9 & TBD & TBD & TBD & TBD \\
+dLLM Ours (Full) & 1.0 & TBD & TBD & TBD & TBD \\
+dLLM Ours (Full) & 0.9 & TBD & TBD & TBD & TBD \\
+dLLM Ours (Full) & 0.7 & TBD & TBD & TBD & TBD \\
+AR HF Ref & --- & TBD & 1.00 & TBD & 1.00 \\
+AR Ours (5 Kernels) & --- & TBD & 1.00 & TBD & 1.00 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+% ============================================================================
+\section{Discussion}
+\label{sec:discussion}
+
+\subsection{How the System Evolved Beyond Our Original Proposal}
+Our initial project proposal planned a standalone C++/CUDA engine written without PyTorch, including a progression of custom matrix-multiply kernels from sequential C++ to OpenMP to tiled tensor-core CUDA. Two converging pieces of evidence redirected the effort into a far stronger systems study:
+\begin{enumerate}
+  \item \textbf{TA Proposal Feedback:} TAs Chih-Chun Chang and Che Chang advised that building an entire inference runtime from scratch and matching cuBLAS in one semester was overly ambitious, recommending that we reuse the Hugging Face tokenizer and weights, focus engineering effort on diffusion-specific CUDA kernels, build ``a minimal inference driver around the selected dLLM, then stretch,'' document the laptop GPU, and rerun benchmarks on Euler.
+  \item \textbf{Empirical Measurements:} Our measurements confirmed that cuBLAS already reaches 12.58~ms at $M=1$ and 13.31~ms at $M=32$ (232--245~GB/s effective weight bandwidth, 91--96\% of the 256~GB/s peak), whereas a naive custom warp-per-row matrix-multiply kernel collapsed from 242~GB/s at $M=1$ to 24~GB/s at $M=32$. At the same time, tracing our early 22~ms/pass reading to laptop power throttling (45~W balanced vs.\ 17.6~ms/pass on the 80~W performance profile) showed that the reference code was already much closer to the 13.6~ms cuBLAS floor than initially thought.
+\end{enumerate}
+Delegating model loading to Hugging Face and dense linear algebra to cuBLAS allowed us to concentrate on the diffusion-specific hot path: static KV storage, CUDA Graphs, five production-verified CUDA kernels, speculative commit--denoise fusion, and rigorous statistical accuracy evaluation.
+
+\subsection{Which Hypotheses Held}
+\textbf{Free Compute Plateau up to $M \approx 64$ (Confirmed).} Increasing query rows $64\times$ from $M=1$ to $M=64$ raised the 28-layer cuBLAS floor by only $+9.3\%$ (12.58 $\to$ 13.75~ms) and full pass latency at $L=128$ by $+15.5\%$ (12.93 $\to$ 14.93~ms). That plateau is precisely what makes both 32-token block diffusion and 64-row speculative commit--denoise fusion effective on bandwidth-bound edge GPUs.
+
+\textbf{``Software Is the Bottleneck'' (Partially Held).} Once power throttling was controlled, short-context software overhead accounted for roughly 19\% of pass time (17.79 $\to$ 14.45~ms, $1.23\times$), not multiples. Removing that 19\% plus 6\% of passes via speculative fusion delivered a $1.29\times$--$1.31\times$ end-to-end speedup over the reference and left 93.3\% of GPU busy time inside cuBLAS. At longer contexts ($L \ge 1{,}024$), however, the reference attention path's cache-concatenation and head-replication cost grows rapidly, where our split-K GQA kernel saves up to $\sim 3.9$~ms/pass at $L=4{,}096$.
+
+\subsection{Domain Dependence and an Honest Verdict on Edge dLLMs}
+The throughput grid isolates the primary lever governing block-diffusion speed on bandwidth-bound GPUs: \emph{tokens committed per pass}, which varies dramatically across domains. Because an $M=32$ diffusion pass costs $1.11\text{--}1.15\times$ an $M=1$ AR pass, block diffusion wins only when local predictability sustains well above 1.15~tok/pass. Step-by-step GSM8K reasoning contains structured arithmetic templates and formatting cues that sustain 2.16--3.13~tok/pass, yielding a genuine $1.94\times$--$2.80\times$ throughput advantage over bandwidth-saturated AR engines. Open-ended prose exhibits far higher local entropy, falling to 1.19~tok/pass at $\tau=0.9$ and narrowing the advantage over AR to $+6.3\%$.
+
+Our engineering verdict is therefore balanced: \textbf{block-diffusion language models are genuinely useful today for predictable, structured single-user workloads on edge GPUs} when an application can tolerate a moderate quality drop (here, 11--16 percentage points on GSM8K-100 across $\tau \in \{0.8, 0.9, 1.0\}$ compared with Qwen2.5-1.5B-Instruct, with $\tau=0.8$ dominating $\tau=0.9$ on the speed--accuracy frontier). They are \textbf{not} yet compelling for open-ended prose (near break-even), tasks requiring peak arithmetic precision at the 1.5B scale, or high-batch datacenter serving where autoregressive models already saturate compute and leave no idle arithmetic capacity for parallel unmasking.
+
+% ============================================================================
+\section{Contributions of Each Team Member}
+\label{sec:contributions}
+
+Below we summarize each member's contributions in alphabetical order by first name.
+
+\subsection{Ayesha Shafique}
+Ayesha led the accuracy evaluation and trace-driven decoding analysis. She built the GSM8K-100 evaluation harness with numeric answer extraction and unit tests, resolved the Euler GCC toolchain conflict and missing chat-template download issue, and executed the full reference threshold sweep ($\tau \in \{1.0, 0.95, 0.9, 0.8, 0.7, 0.5\}$) and autoregressive baseline on Euler's RTX~4000 Ada GPUs. She implemented the paired statistical analysis pipeline (95\% Wilson score intervals, exact two-sided McNemar tests, and speed--accuracy charts), audited questionable model generations by hand to construct the 14 deterministic grade corrections, and diagnosed near-tie BF16 divergence between engines. She also authored the per-pass trace analyzer whose hit-rate measurements (92.6\%/91.7\% for commit--denoise fusion vs.\ 47.3\%/35.5\% for two-step denoising) guided the engine's strategy decisions, implemented and evaluated the heuristic look-ahead and stable-guess early-commit rules, and ran early engine accuracy verification. She also ran the first Euler reproduction jobs: the full correctness suite on the RTX~4000 Ada and the seeded GSM8K subset across both models and engines (Section~\ref{sec:res-euler}), adding two hand grades for answers the extractor misread. Fig.~\ref{fig:ayesha-pipe} illustrates her evaluation workflow.
+
+\begin{figure}[!t]
+\centering
+\resizebox{\columnwidth}{!}{%
+\begin{tikzpicture}[
+  font=\scriptsize\sffamily,
+  node distance=3.2mm and 3.5mm,
+  box/.style={rectangle, rounded corners=2.5pt, draw=SlateDark, line width=0.6pt, align=center, inner sep=3pt, minimum height=7.5mm},
+  arr/.style={-{Stealth[length=1.7mm,width=1.3mm]}, line width=0.7pt, draw=SlateDark}
+]
+\node[box, fill=SlateLight] (ds) {GSM8K-100\\(seed 759)};
+\node[box, fill=BlueLight, right=of ds] (harn) {Evaluation Harness\\Euler $\tau$-sweep \& rules};
+\node[box, fill=TealLight, right=of harn] (stat) {Statistical Analysis\\Hand grades, Wilson, McNemar};
+\node[box, fill=PurpleLight, below=of harn] (tr) {Trace Analyzer\\30-problem traces};
+\node[box, fill=AmberLight, right=of tr] (dec) {Build Fusion (92.6\%)\\Drop 2-Step \& Rules};
+\draw[arr] (ds) -- (harn);
+\draw[arr] (harn) -- (stat);
+\draw[arr] (ds) |- (tr);
+\draw[arr] (tr) -- (dec);
+\end{tikzpicture}%
+}
+\caption{Overview of Ayesha Shafique's accuracy evaluation, paired statistical analysis, and trace-driven strategy workflow.}
+\label{fig:ayesha-pipe}
+\end{figure}
+
+\subsection{M Sadman Sakib}
+Sadman designed and implemented the parallel token-selection kernel and two fused pointwise/normalization kernels. He built parallel selection (Fig.~\ref{fig:sel-stages}) from an initial correct baseline into the optimized four-stage pipeline featuring chunked vocabulary reductions ($38 \times 4{,}096$), exact BF16-rounded probability and threshold emulation, monotonicity-safe chunk pruning for candidate search, and warp-parallel commit using ballot and first-set-bit intrinsics—achieving a $7.61\times$ CUDA-Graph speedup over PyTorch on an RTX~3090 (17.41 vs.\ 132.53~$\mu$s) while passing all reference-tensor, cross-chunk tie, and live multi-prompt parity tests. He also implemented and benchmarked a fused three-stage selection variant and retained the faster four-stage design based on measured latency. In addition, he wrote the fused residual-add-with-RMSNorm kernel ($-0.70$~ms/pass in the engine) and the fused SiLU-gated multiply kernel using 128-bit vectorized loads with scalar fallbacks, and collected RTX~3090 CUDA-Graph benchmarks and Nsight Compute profiles.
+
+\subsection{Munasib Ilham}
+Munasib designed and implemented the block-causal grouped-query attention kernel and the fused RoPE-with-KV-cache-write kernel. He developed the attention kernel through three iterations (Fig.~\ref{fig:attn-tiling}): a per-query-head baseline, a shared-memory K/V-tile kernel serving all 6 query heads per KV head with coalesced 16-byte loads and padded $K$ stride to avoid bank conflicts, and a graph-safe split-K Flash-Decoding kernel with a dedicated combine reduction that outperforms Hugging Face's attention path across all $L \in [128, 4096]$ for $M=1$ and $M=32$ (saving up to $\sim 3.9$~ms/pass at $L=4{,}096$). He also wrote the fused RoPE-and-KV-write kernel ($-0.61$~ms/pass in the engine), extended the attention kernel to arbitrary multiples of 32 for block-aligned prefill, handled full-length rotary tables with bucket-sliced caches, and verified correctness across 1,080 split-K configurations including unaligned positions, NaN-filled stale cache slots, and CUDA Graph replay.
+
+\subsection{Sparsh Mishra}
+Sparsh served as project lead and built the inference engine, system integration, and primary benchmarking infrastructure. He drafted the project plan, operator interface contracts, reference profiles, reference activation-tensor capture tool, and trace dumper. He designed and implemented the static-cache, CUDA-Graph inference driver (Fig.~\ref{fig:sys-arch}), including autoregressive calibration mode, packed Q/K/V and MLP projections, bucket-free graph capture with custom attention, early end-of-sequence termination verification, and speculative 64-row commit--denoise fusion (Algorithm~1). He integrated all five CUDA kernels into the driver, built the same-state divergence parity probe, executed the RTX~4060 cumulative ablation, attention context sweep, step-cost break-even sweep, GSM8K and prose throughput grid, CUDA \texttt{llama.cpp} calibration, full GSM8K-100 engine runs, and Nsight Compute roofline captures, and engineered the self-contained Euler Slurm reproduction kit.
+
+\medskip
+\noindent\textit{Note on Contribution Granularity.} Much of the architectural design, debugging, and optimization work took place in whiteboard sessions and joint discussions, and team members committed code at very different granularities—some in frequent incremental commits and others in consolidated, thoroughly tested feature commits. Commit counts therefore do not fairly reflect relative effort; core pillars of the final system, notably the split-K block-causal attention kernel and the parallel token-selection and fused normalization/MLP kernels, were authored by team members with fewer commits.
+
+% ============================================================================
+\section{Future Work}
+\label{sec:future}
+
+Several promising directions remain open for future investigation:
+\begin{itemize}
+  \item \textbf{Broader Benchmarks and Hardware:} Completing the remaining Euler RTX~4000 Ada engine-ablation and throughput-grid runs (Section~\ref{sec:res-euler}), scaling GSM8K from 100 to all 1,319 test problems for headline configurations, adding code-synthesis benchmarks (HumanEval~\cite{chen2021humaneval} and MBPP~\cite{austin2021mbpp}) where syntactic predictability may benefit parallel unmasking, evaluating long-prompt workloads ($L \ge 2{,}048$) where custom attention saves several milliseconds per pass, and measuring high-bandwidth desktop or datacenter GPUs where software overhead occupies a larger share of pass latency.
+  \item \textbf{Tensor-Core Block Attention and Prefill Scratch Bounds:} Nsight Compute shows that our split-K attention kernel is compute- and latency-bound (56--63\% SM, 7\% DRAM) and crosses above the HF path for $M=64$ at $L \ge 512$. Mapping the $6R = 48$ query vectors per KV head onto BF16 tensor-core instructions and capping split-K partial buffer growth on long prefills would accelerate both 64-row passes and long-context prompts.
+  \item \textbf{Two-Branch Attention for Speculative Pipelining:} If future block-diffusion models achieve higher multi-token commit predictability, a two-branch attention kernel sharing prefix K/V loads across both branches could revisit speculative two-step denoising at lower $c(L)$.
+  \item \textbf{8-Bit Weight Quantization:} With cuBLAS matrix multiplications already consuming 93.3\% of pass time, halving weight traffic via FP8 (native on Ada) or W8A16 dequant-in-GEMM kernels is the largest remaining per-pass lever ($\sim 6\text{--}7$~ms theoretical floor), though confidence-threshold calibration under quantization must be re-measured.
+  \item \textbf{Low-Entropy Applications and Interactive Front-End:} Wrapping the engine in an interactive streaming chat interface and targeting naturally low-entropy domains—code editing, structured JSON/schema generation, and fill-in-the-middle completion—where bidirectional block context excels.
+  \item \textbf{Exhausted Directions:} Our empirical results indicate that simple heuristic early-commit rules (matched or beaten by lowering $\tau$ to 0.8) and speculative two-step denoising at aggressive thresholds ($\tau=0.7$, $h=35.5\%$) are exhausted for this model family.
+\end{itemize}
+
+\textbf{Artifact Availability.} All source code, CUDA kernels, evaluation scripts, benchmark runners, and Slurm job scripts are available in the project repository (\url{https://github.com/iSparsh/dLLM-inference-engine}), organized under \texttt{dllm/} (inference driver and reference operators), \texttt{csrc/} (CUDA kernels), \texttt{bench/} (microbenchmarks and end-to-end sweeps), \texttt{eval/} (GSM8K-100 harness, hand grades, and trace analysis), and \texttt{scripts/euler/} (reproducible cluster job kit).
+
+% ============================================================================
+\bibliographystyle{IEEEtran}
+\bibliography{refs}
+
+\end{document}
