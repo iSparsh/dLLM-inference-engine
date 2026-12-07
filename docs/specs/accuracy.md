@@ -93,7 +93,7 @@ c) Write the go/no-go note `docs/report/hit-rates.md` (half a page: the numbers,
 
 ## Problem 5 (M2). P4: a smarter commit rule
 
-a) Add one or two approximate commit rules to `dllm/reference_decode.py` behind an explicit experimental option that is off by default (coordinate with the Engine slice, which owns that file). Candidates:
+a) Experimental commit rules live in `dllm/commit_rules.py` behind explicit off-by-default CLI flags on `eval/gsm8k.py` (`--look-ahead CONFIDENCE` and `--stable-guess CONFIDENCE`), keeping `dllm/reference_decode.py` clean as the baseline oracle. Candidates:
    - **stability commit:** also commit a masked slot whose guess has been the same for 2 consecutive passes with confidence above a lower threshold (e.g. 0.5);
    - **look-ahead commit:** also commit slots beyond the current 8-slot window if their confidence exceeds a stricter τ₂ (e.g. 0.98).
 
@@ -101,7 +101,7 @@ b) Run each rule on GSM8K-100 on Euler at τ = 0.9 and report passes per problem
 
 ## Problem 6 (M3). Our engine's accuracy
 
-When the Engine slice's driver runs with our kernels, rerun GSM8K-100 with `--engine ours` at τ = 0.9 and AR on Euler. Report per-problem agreement with the reference runs by comparing the generated token IDs, including the stop token (identical text or grades can hide differences). The claim "our engine is faster *at the same accuracy*" rests on this check.
+When the Engine slice's driver runs with our kernels, rerun GSM8K-100 with `--engine ours` at τ = 0.9 and AR on the target GPU (`eval/gsm8k.py`, analyzed via `eval/analyze.py --compare-engine` and `eval/tie_check.py`). Note that minor BF16 accumulation differences in `add_rmsnorm` can shift near-tie token choices downstream (lowering exact token-ID match rates while keeping paired GSM8K-100 accuracy statistically indistinguishable by McNemar test — see [`docs/report/accuracy.md`](../report/accuracy.md) and [`docs/report/p1-p2-p3.md`](../report/p1-p2-p3.md)). Report both exact token agreement (through the stop token) and paired grade agreement. When running on Euler's `instruction` partition, expect jobs to land on either `RTX 4000 SFF Ada` or `RTX 4000 Ada Generation` cards (so runtime may vary slightly while generated tokens for a given binary stay deterministic).
 
 ## Problem 7 (M3). Write-up
 

@@ -8,7 +8,7 @@ Everyone sets up two things: **a local environment** (for writing code, running 
 | Windows + NVIDIA GPU (through WSL2) | everything | reproducible runs, long sweeps |
 | macOS (Apple Silicon, macOS 14 or newer) | all Python code, tests on CPU, analysis, charts | anything that needs CUDA: kernels, model runs, benchmarks |
 
-Everything below was tested on 2026-11-17 on Linux (RTX 4060 Laptop, driver 620, CUDA 13.4) with a fresh clone. The macOS dependency set was resolved but not run on a Mac; the Euler scripts were syntax-checked but not yet run on Euler. If a step fails for you, post the error in the team chat and we'll fix this file.
+This workflow has been verified on Linux (RTX 4060 Laptop, CUDA 13.0/13.4); see the Euler section below and `scripts/check_macos.sh` for cluster and macOS notes. Note that Euler's `instruction` partition assigns both **RTX 4000 Ada Generation** and **RTX 4000 SFF Ada** GPUs (`sm_89`), which have different power limits and clock profiles, so always inspect the recorded GPU name and clocks in `.meta.json`. If a step fails for you, post the error in the team chat and we'll fix this file.
 
 **Pinned versions** (in `pyproject.toml` and `uv.lock`; don't change them without telling the team): Python 3.12, `torch==2.14.1` (the CUDA 13.0 build on Linux), `transformers==4.53.3` (5.x breaks the dLLM's model code), `huggingface_hub==0.36.2`, `einops==0.8.2` (the dLLM's model code needs it).
 
@@ -27,11 +27,12 @@ Then:
 curl -LsSf https://astral.sh/uv/install.sh | sh        # installs uv (the Python package manager); open a new shell after
 git clone https://github.com/iSparsh/dLLM-inference-engine.git
 cd dLLM-inference-engine
-uv sync                                                 # creates .venv with the pinned versions (~3 GB, mostly torch)
-export CUDA_HOME=/usr/local/cuda                        # the folder that contains bin/nvcc; put this in your ~/.bashrc
-uv run python tools/download_models.py                  # both models, ~3.1 GB each, into ~/.cache/huggingface
-uv run python tools/smoke_test.py                       # builds our CUDA ops (1-2 min the first time) and runs the dLLM once
-uv run pytest -q                                        # most tests skip until the kernels are written; none should fail
+uv sync --locked                                          # creates .venv with the pinned versions (~3 GB, mostly torch)
+tools/fetch_golden.sh                                     # extracts tracked real-model fixtures into artifacts/golden/
+export CUDA_HOME=/usr/local/cuda                          # the folder that contains bin/nvcc (or /opt/cuda); put this in your ~/.bashrc
+uv run --locked python tools/download_models.py           # both models, ~3.1 GB each, into ~/.cache/huggingface
+uv run --locked python tools/smoke_test.py                # builds our CUDA ops (1-2 min the first time) and runs the dLLM once
+uv run --locked pytest -q -rs                             # full CPU + GPU test suite (all ops + engine)
 ```
 
 `smoke_test.py` should end with a line like `example_axpy passed; generated tokens=..., passes=..., ms/pass=...`.
@@ -92,7 +93,7 @@ Optional: with the model downloaded, you can run the harness on the CPU for quic
 
 ## Euler (everyone)
 
-Euler is UW's Slurm cluster. Our course partition (`instruction`) has **NVIDIA RTX 4000 SFF Ada** GPUs: the same architecture as the RTX 4060 Laptop (sm_89), 20 GB of memory, about 280 GB/s. Rules that matter: **never run programs on the login node** (CAE suspends accounts for it); compiling there is allowed. One GPU per job, 45 minutes maximum.
+Euler is UW's Slurm cluster. Our course partition (`instruction`) allocates **NVIDIA RTX 4000 SFF Ada** and **RTX 4000 Ada Generation** GPUs (both `sm_89`, 20 GB of memory, up to ~280 GB/s; SFF and full-height cards differ in TDP and boost clocks, so record the GPU name and clocks in `.meta.json`). Rules that matter: **never run programs on the login node** (CAE suspends accounts for it); compiling there is allowed. One GPU per job, 45 minutes maximum.
 
 **One-time setup** (one job; the first run downloads about 9 GB, so allow most of the 45 minutes):
 

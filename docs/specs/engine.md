@@ -6,9 +6,9 @@ Milestones: M0 Thu 11/19 · M1 Sun 11/22 · M2 Sun 11/29 · M3 Wed 12/2 · slide
 This slice is the critical path: every other slice either plugs into the engine or measures it. Its first job is to keep the others unblocked (golden tensors, traces, a driver they can switch their ops into), and only then to make the engine fast.
 
 **What you hand in** (on branch `slice/engine`, merged to `main` by pull request):
-- `dllm/engine/`: the driver (decode loop, static KV cache, CUDA Graph capture, per-op backend switch, AR mode, P1 and whichever of P2/P3 the data supports).
-- The published golden tensors and the trace tool runs the other slices need.
-- `bench/run_grid.py` and the final benchmark grid in `results/grid/`, plus the ablation waterfall chart.
+- `dllm/engine/`: the driver (`driver.py`, `single_pass.py`, `eos.py`: decode loop, static KV cache, CUDA Graph capture, per-op backend switch, packed QKV, length buckets, AR mode, P1 early stop on EOS, and P2 fused commit + next-block denoise; P3 was ruled out by trace hit-rates and M=64 kernel cost in [`docs/report/p1-p2-p3.md`](../report/p1-p2-p3.md)).
+- The tracked golden fixture archive (`tests/fixtures/dllm-golden-v1.tar.gz`, unpacked with `tools/fetch_golden.sh`) and `tools/dump_traces.py`.
+- `bench/run_grid.py`, `bench/run_waterfall.py`, `bench/run_step_cost.py`, and their RTX 4060 results/charts under `results/` and [`docs/report/`](../report/g4-grid.md).
 - The reference profile (`docs/research/reference-profile.md`).
 - Report sections: the engine design, the waterfall, the overall results. Slides for the same.
 
@@ -67,9 +67,9 @@ b) **P2 and P3:** read the Accuracy slice's hit-rate note (Wed 11/25). Build P2 
 
 ## Problem 5 (M3). The final grid
 
-a) `bench/run_grid.py` runs, at batch size 1 on 10 GSM8K-100 prompts (plus one prose prompt set):
+a) `bench/run_grid.py` runs (with `--suite {gsm8k,prose,both}`), at batch size 1 on 10 GSM8K-100 prompts and/or the prose prompt set (`eval/prose_prompts.jsonl`):
    - {dLLM, AR} × {reference, our engine}, the dLLM at τ ∈ {1.0, 0.9, 0.7};
-   - llama.cpp AR throughput from the Selection slice's baseline script (`llama-bench` measures synthetic generation speed; running llama.cpp on the actual prompts would need its own runner with the same template and stop rules, which is optional).
+   - llama.cpp AR throughput via `bench/run_llamacpp.py` (`llama-bench` synthetic `tg128`/`pp128` plus real GSM8K prompts via `llama-cli`).
    It writes results rows only; charts read those files.
 
 b) Run it on the 4060 (performance profile, clocks logged), on Euler, and get it run on the 3090.

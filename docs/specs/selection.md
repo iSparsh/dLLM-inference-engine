@@ -5,8 +5,8 @@ Milestones: M0 Thu 11/19 · M1 Sun 11/22 · M2 Sun 11/29 · M3 Wed 12/2 · slide
 
 **What you hand in** (on branch `slice/selection`, merged to `main` by pull request):
 - `csrc/k3_silu_mul.cu`, `csrc/k3_add_rmsnorm.cu`, `csrc/k1_select_commit.cu`, passing `tests/test_ops.py` for all three.
-- Benchmark results in `results/selection/` (`bench/bench_op.py --out-dir results/selection`).
-- The cross-GPU baseline script `bench/run_baselines.sh` and its results for every GPU the team has, in `results/baselines/`.
+- Benchmark results in `results/selection/` (`bench/bench_op.py --out-dir results/selection`), plus the step-cost sweep (`bench/run_step_cost.py`, `docs/report/step-cost.md`) and `tools/ncu_kernels.sh`.
+- The llama.cpp cross-engine baseline runner `bench/run_llamacpp.py` (`tg128`/`pp128` via `llama-bench` and real GSM8K prompts via `llama-cli`) and its results (for example `results/llamacpp_4060/`).
 - An Nsight Compute summary for K1 (`docs/report/selection-profile.md`).
 - Your report section draft in `docs/report/selection.md`, and 2–3 slides.
 

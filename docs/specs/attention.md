@@ -110,7 +110,7 @@ b) Pass the tests for every combination the contract requires (`M ∈ {1, 32, 64
 uv run pytest tests/test_ops.py -k block_attention -v
 ```
 
-c) Record the v1 time for `M ∈ {1, 32, 64}` at context lengths `L ∈ {128, 512, 1024, 2048, 4096}`:
+c) Record the v1 time for `M ∈ {1, 32, 64}` at context lengths `L ∈ {128, 256, 512, 1024, 2048, 4096}` (`bench/bench_op.py --sweep-L`):
 ```
 uv run python bench/bench_op.py --op block_attention --backend ours --sweep-L --graph --out-dir results/attention
 ```
@@ -128,7 +128,7 @@ c) **Skip what isn't visible.** Whole key tiles past `q_start + M` are never loa
 
 d) *Optional:* use tensor cores (WMMA or `mma.sync`, bf16 inputs with fp32 accumulation) for the `q·k` and `p·v` products. With `M = 32` and 6 heads per KV head you have 192 query rows per KV head, which is enough to fill a tensor-core tile. Rounding the probabilities to bf16 for the `p·v` product adds error; check you stay within the tolerance.
 
-e) Compare against the baselines at `M ∈ {1, 32, 64}` and `L ∈ {128, 512, 1024, 2048, 4096}`, all as graph replays:
+e) Compare against the baselines at `M ∈ {1, 32, 64}` and `L ∈ {128, 256, 512, 1024, 2048, 4096}`, all as graph replays:
 ```
 uv run python bench/bench_op.py --op block_attention --baseline hf_cat      --sweep-L --graph --out-dir results/attention
 uv run python bench/bench_op.py --op block_attention --baseline sdpa_nomask --sweep-L --graph --out-dir results/attention
@@ -137,7 +137,7 @@ uv run python bench/bench_op.py --op block_attention --backend ours         --sw
    - `hf_cat` is what the HF reference does (cat + repeat_kv + masked SDPA, at the real length);
    - `sdpa_nomask` is SDPA alone on prepared inputs without a mask: a lower bound for a library call. It is a timing reference only; it computes different values, since it ignores the mask;
    - `--backend torch` is our full-capacity PyTorch reference: a correctness reference, slow by design.
-   Plot time vs `L` for all of them. Run the same sweep on Euler (RTX 4000 SFF Ada) so the result is reproducible.
+   Plot time vs `L` using `bench/plot_attention_sweep.py` (producing e.g. `docs/report/attention-sweep-4060.png`). Run the same sweep on Euler (`RTX 4000 SFF Ada` / `RTX 4000 Ada Generation`, checking GPU name and clocks in `.meta.json`) so the result is reproducible.
 
 f) Profile your final version with Nsight Compute at `M = 32`, `L = 1024`:
 ```
