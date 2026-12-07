@@ -1,0 +1,12 @@
+{"prompt_id": "gsm8k-0052", "text_sha256": "df3b07acb5babad6918865f1249a56c77516435191c80156bc12b8ec77f1333b", "correct": true, "reason": "number written before the #### marker"}
+{"prompt_id": "gsm8k-0151", "text_sha256": "8f197658474d8d8e1f2846146a2e961b39ca95f6fc6a369ad533276048f83a00", "correct": true, "reason": "#### marker written where the number belongs"}
+{"prompt_id": "gsm8k-0151", "text_sha256": "98d454876c53af246c5c89d2a91f8386dfdb5d7aec87675abaea68b4190875e5", "correct": true, "reason": "#### marker written where the number belongs"}
+{"prompt_id": "gsm8k-0187", "text_sha256": "00576fe94c470e8b724e671e7a51075412894572634f1aa9040105bcd86cd33f", "correct": true, "reason": "answer stated in the final sentence"}
+{"prompt_id": "gsm8k-0187", "text_sha256": "f60c38a7983f2dfc0f51fac85ba6765eb4a26cc764db02870cc236ef7746813a", "correct": true, "reason": "answer stated in the final sentence"}
+{"prompt_id": "gsm8k-0287", "text_sha256": "90278e9a24034e25582d0411a078293bd9f4e0f9bc13c5bdb78d7a9a903bc065", "correct": true, "reason": "answer stated in the final sentence"}
+{"prompt_id": "gsm8k-0595", "text_sha256": "101819a5a55ced08af36e7d5998f38a7b9e5ab9b5d078881747924bdd1b1dd6b", "correct": true, "reason": "answer stated in the final sentence"}
+{"prompt_id": "gsm8k-0595", "text_sha256": "635b52a3e28ab5f88231d73581b940b9a00120bbdc1950050dbb09cee7000f8b", "correct": true, "reason": "answer stated in the final sentence"}
+{"prompt_id": "gsm8k-0595", "text_sha256": "e7766b929574e6c20e40243190bf2baf4b2e4fda959f63ddda54fdcb1cd5fffa", "correct": true, "reason": "answer stated in the final sentence"}
+{"prompt_id": "gsm8k-0726", "text_sha256": "569911b7217ec2a9ce506768f16c76aeba4ced58b5ffed57587b021eafb0d077", "correct": false, "reason": "looping answer whose last number happens to equal the gold answer"}
+{"prompt_id": "gsm8k-0909", "text_sha256": "9e5a0f7afb36f167b7d559c51d4b6377d47cb59d773e68205ad18b219eb77be7", "correct": true, "reason": "answer stated in the final sentence"}
+{"prompt_id": "gsm8k-1059", "text_sha256": "f7af816354d91734f25c93f845e1f0c85df3f11759d0fb115aaadecdfe8bce0f", "correct": true, "reason": "number written before the #### marker"}
