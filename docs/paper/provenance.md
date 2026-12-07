@@ -15,7 +15,7 @@ Every quantitative claim, hardware specification, kernel parameter, and benchmar
 | RTX 4060 Laptop: Ada `sm_89`, 24 SMs, 8 GB GDDR6, 128-bit bus, 256 GB/s theoretical peak, 12.06 ms weight floor, 80 W performance cap | Abstract, §I, §II-B, §V-A | `docs/research/pilot-measurements.md:7,25`, `docs/research/fastdllm-v2-survey.md:210`, `results/profile_engine/*.meta.json` |
 | Driver `620.85.02`, PyTorch `2.14.1+cu130`, `transformers` `4.53.x`, boosted clocks 2,505–2,535 MHz SM / 8,001 MHz mem | §V-A, §VI-A, §VI-E | `docs/report/waterfall.md:14`, `docs/report/step-cost.md:16`, `docs/report/g4-grid.md:3` |
 | RTX 3090: Ampere `sm_86`, 82 SMs, 24 GB, 936 GB/s nominal peak, WSL2, Nsight Compute `2025.4.1` | §V-A, §VI-C | `docs/PLAN.md:191`, `docs/research/fastdllm-v2-survey.md:217`, `docs/report/selection-profile.md:5` |
-| Euler cluster: RTX 4000 Ada Generation / RTX 4000 SFF Ada, `sm_89`, 20 GB VRAM, ~280 GB/s, 45-min `instruction` partition limit, CUDA 13.0.0, system GCC 14.3.1 | §V-A, §VI-I | `docs/PLAN.md:192-196`, `docs/INTERFACES.md:204-205`, `scripts/euler/README.md:3,42` |
+| Euler cluster: RTX 4000 Ada Generation / RTX 4000 SFF Ada, `sm_89`, 20 GB VRAM, ~280 GB/s (SFF, 7,001 MHz) and ~342 GB/s (full-power card, 8,551 MHz, same 160-bit bus assumed), 45-min `instruction` partition limit, CUDA 13.0.0, system GCC 14.3.1 | §V-A, §VI-I | `docs/PLAN.md:192-196`, `docs/INTERFACES.md:204-205`, `scripts/euler/README.md:3,42`, `scripts/euler/probe_122802.txt:730-735`, `results/euler/bench_engine/146153/**/*.meta.json` |
 
 ---
 
