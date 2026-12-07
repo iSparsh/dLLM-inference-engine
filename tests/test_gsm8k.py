@@ -52,6 +52,7 @@ def test_is_correct(predicted: str | None, gold: str, expected: bool) -> None:
         ["--limit", "0"],
         ["--model", "ar", "--stable-guess", "0.8"],
         ["--model", "dllm", "--max-new-tokens", "16"],
+        ["--model", "ar", "--max-new-tokens", "0"],
         ["--ours", "silu_mul"],
         ["--engine", "ours", "--look-ahead", "0.9"],
         ["--engine", "ours", "--ours", "no_such_op"],

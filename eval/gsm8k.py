@@ -4,7 +4,7 @@ Writes one results row per problem (docs/INTERFACES.md §6) plus the generated t
 
 Example: uv run python eval/gsm8k.py --model dllm --tau 0.9 --limit 2
 The P4 commit rules are experimental: --stable-guess 0.5 or --look-ahead 0.98.
-Our engine: --engine ours, optionally with --ours select_commit,silu_mul for our kernels.
+Our engine: --engine ours, optionally with --ours select_commit,silu_mul (or all) for our kernels.
 """
 
 import argparse
@@ -102,8 +102,9 @@ def engine_decoder(
     max_new_tokens: int,
     tau: float,
     longest_prompt: int,
-) -> Decoder:
-    """Output ids, prompt included, and passes after prefill as the engine counts them."""
+) -> tuple[Decoder, dict]:
+    """The decoder, which returns output ids with the prompt and passes after prefill as
+    the engine counts them, and the engine settings to record with the results."""
     from dllm.engine import Engine
 
     longest_sequence = longest_prompt + max_new_tokens + BLOCK
@@ -117,7 +118,13 @@ def engine_decoder(
             output_ids = engine.ar_generate(prompt_ids, max_new_tokens)
         return output_ids, engine.stats.passes
 
-    return run
+    engine_metadata = {
+        "capacity": engine.capacity,
+        "bucket": engine.bucket,
+        "graphs": engine.graphs,
+        "prefill_attention": "torch",
+    }
+    return run, engine_metadata
 
 
 def generate(run_decoder: Decoder, prompt_ids: Tensor) -> tuple[Tensor, int, float]:
@@ -140,7 +147,7 @@ def main() -> None:
         "--ours",
         default="",
         metavar="OPS",
-        help="with --engine ours: comma-separated ops to run on our CUDA kernels",
+        help="with --engine ours: comma-separated ops to run on our CUDA kernels, or 'all'",
     )
     parser.add_argument("--tau", type=float, default=0.9, help="dLLM threshold")
     parser.add_argument("--max-new-tokens", type=int, default=512)
@@ -171,7 +178,13 @@ def main() -> None:
         parser.error(
             f"--max-new-tokens must be at least {BLOCK}: the dLLM generates whole blocks"
         )
-    our_kernels = [name for name in args.ours.split(",") if name]
+    if args.max_new_tokens < 1:
+        parser.error("--max-new-tokens must be at least 1")
+    our_kernels = (
+        list(ops.available())
+        if args.ours == "all"
+        else [name for name in args.ours.split(",") if name]
+    )
     if args.engine == "reference" and our_kernels:
         parser.error("--ours applies to --engine ours only")
     if args.engine == "ours" and rule is not None:
@@ -179,6 +192,9 @@ def main() -> None:
     for name in our_kernels:
         if name not in ops.available():
             parser.error(f"--ours takes ops from {list(ops.available())}")
+    if our_kernels and not torch.cuda.is_available():
+        parser.error("--ours requires a CUDA device")
+    for name in our_kernels:
         ops.set_backend(name, "ours")
 
     lines = PROBLEMS.read_text().splitlines()[: args.limit]
@@ -198,9 +214,10 @@ def main() -> None:
         }
     else:
         decoding = {"tau": None}
+    engine_metadata: dict = {}
     if args.engine == "ours":
         longest_prompt = max(len(prompt_ids) for prompt_ids in prompts.values())
-        run_decoder = engine_decoder(
+        run_decoder, engine_metadata = engine_decoder(
             model, args.model, args.max_new_tokens, args.tau, longest_prompt
         )
     else:
@@ -218,6 +235,7 @@ def main() -> None:
             "model": args.model,
             "max_new_tokens": args.max_new_tokens,
             **decoding,
+            **engine_metadata,
         },
         root=args.out.parent,
     )

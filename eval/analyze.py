@@ -4,6 +4,7 @@ Reads every run eval/gsm8k.py wrote to one results folder, applies the hand-corr
 in eval/hand_grades.jsonl, and prints Markdown tables (docs/specs/accuracy.md, Problems 3 and 5).
 
 Example: uv run python eval/analyze.py results/gsm8k
+Engine agreement: uv run python eval/analyze.py --compare-engine REF.meta.json ENGINE.meta.json
 """
 
 import argparse
@@ -340,15 +341,62 @@ def draw_commit_rule_chart(runs: list[Run], chart_path: Path) -> None:
     figure.savefig(chart_path, dpi=200)
 
 
+def compare_engine(reference_path: Path, engine_path: Path) -> None:
+    """Print token-for-token agreement and paired grades of an engine run against the reference."""
+    hand_grades = load_hand_grades()
+    reference = load_run(reference_path, hand_grades)
+    engine = load_run(engine_path, hand_grades)
+    reference_meta = json.loads(reference_path.read_text())
+    engine_meta = json.loads(engine_path.read_text())
+    if reference_meta["engine"] != "reference" or engine_meta["engine"] != "ours":
+        raise ValueError("Pass the reference run first and the engine run second.")
+    if (
+        reference.model != engine.model
+        or reference.tau != engine.tau
+        or reference.commit_rule != engine.commit_rule
+        or reference.max_new_tokens != engine.max_new_tokens
+        or not reference.rows
+        or reference.rows.keys() != engine.rows.keys()
+    ):
+        raise ValueError("Runs must use the same model, decoding settings and problem IDs.")
+    total = len(reference.rows)
+    different = [
+        prompt_id
+        for prompt_id, row in engine.rows.items()
+        if row["token_ids"] != reference.rows[prompt_id]["token_ids"]
+    ]
+    both_right, engine_only, ref_only, both_wrong = paired_counts(engine, reference)
+    print(f"Exact token matches including EOS: {total - len(different)}/{total}")
+    print(f"Accuracy: reference {reference.correct}/{total}, engine {engine.correct}/{total}")
+    print(
+        f"Both right {both_right}, engine only {engine_only}, "
+        f"reference only {ref_only}, both wrong {both_wrong}"
+    )
+    print(f"McNemar p = {format_p_value(mcnemar_p_value(engine_only, ref_only))}")
+    if different:
+        print(f"Different token sequences: {', '.join(different)}")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
-    parser.add_argument("results", type=Path, help="folder written by eval/gsm8k.py")
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("results", type=Path, nargs="?", help="folder written by eval/gsm8k.py")
+    mode.add_argument(
+        "--compare-engine", type=Path, nargs=2, metavar=("REFERENCE_META", "ENGINE_META")
+    )
     parser.add_argument(
         "--charts", type=Path, default=Path("docs/report"), help="folder for the charts"
     )
     args = parser.parse_args()
+
+    if args.compare_engine:
+        try:
+            compare_engine(*args.compare_engine)
+        except ValueError as exc:
+            parser.error(str(exc))
+        return
 
     runs = load_runs(args.results)
     print_settings_table(runs)
