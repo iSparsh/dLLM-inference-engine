@@ -186,6 +186,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--ours", default="", help="comma-separated ops on our kernels, or 'all'")
     parser.add_argument("--packed-qkv", action="store_true", help="if the Engine supports it")
     parser.add_argument(
+        "--p2",
+        action="store_true",
+        help="profile a 64-row P2 fused commit and next-block window-0 denoise pass",
+    )
+    parser.add_argument(
         "--L", type=int, default=128, help="valid KV length including the pass's own rows"
     )
     parser.add_argument("--capacity", type=int, default=1024)
@@ -205,7 +210,9 @@ def main() -> None:
     parser = build_parser()
     args = parser.parse_args()
     ours = parse_ours(args.ours, list(ops.available()), parser)
-    rows = 32 if args.model == "dllm" else 1
+    if args.p2 and args.model != "dllm":
+        parser.error("--p2 requires --model dllm")
+    rows = 64 if args.p2 else (32 if args.model == "dllm" else 1)
     if not rows <= args.L <= args.capacity:
         parser.error(f"--L must be between {rows} and --capacity ({args.capacity})")
     if args.bucket is not None and args.bucket < 1:
@@ -224,6 +231,7 @@ def run(args: argparse.Namespace, ours: list[str], rows: int) -> None:
     from torch.profiler import ProfilerActivity, profile, record_function
 
     from dllm import ops
+    from dllm.config import BLOCK
     from dllm.engine import Engine
     from dllm.models import load
     from dllm.results import ResultWriter
@@ -236,6 +244,7 @@ def run(args: argparse.Namespace, ours: list[str], rows: int) -> None:
         capacity=args.capacity,
         bucket=args.bucket,
         packed_qkv=args.packed_qkv,
+        p2=args.p2,
         graphs=True,
     )
     if dropped:
@@ -252,16 +261,21 @@ def run(args: argparse.Namespace, ours: list[str], rows: int) -> None:
         if start:
             engine._prefill(stream[:start])
         engine.net.start.fill_(start)
-        engine.ids.copy_(stream[start:])
+        if args.p2:
+            engine.ids.copy_(stream[start : start + BLOCK])
+            engine.guess.copy_(stream[start + BLOCK : start + BLOCK + 1])
+        else:
+            engine.ids.copy_(stream[start:])
         engine.window.copy_(torch.tensor([0, 8], dtype=torch.int32))
         for name in ours:
             ops.set_backend(name, "ours")
         length = engine._length(start, rows)
-        body = (
-            (lambda: engine._denoise(length, args.tau))
-            if args.model == "dllm"
-            else (lambda: engine._ar_step(length))
-        )
+        if args.p2:
+            body = lambda: engine._commit_denoise(length, args.tau)
+        elif args.model == "dllm":
+            body = lambda: engine._denoise(length, args.tau)
+        else:
+            body = lambda: engine._ar_step(length)
         graph, _ = engine._capture(body)
         ms_median = benchmark(graph.replay, repeats=args.timing_iters)
         graph.replay()
@@ -294,6 +308,7 @@ def run(args: argparse.Namespace, ours: list[str], rows: int) -> None:
             "capacity": args.capacity,
             "bucket": getattr(engine, "effective_bucket", engine.bucket),
             "packed_qkv": bool(kwargs.get("packed_qkv")),
+            "p2": bool(args.p2),
             "profile_passes": args.profile_passes,
             "timing_iters": args.timing_iters,
         },
