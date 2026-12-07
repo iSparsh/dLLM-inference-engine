@@ -1,5 +1,7 @@
 # Work Slices
 
+> **Status:** These specs document the original M1–M3 work-slice assignments. All five custom CUDA kernels, the graph-captured driver (`dllm/engine/driver.py`), P1/P2 optimizations (P3 judged no-go), and the RTX 4060 benchmark/accuracy evaluations are implemented on `main` and summarized in [`docs/report/`](../report/g4-grid.md).
+
 The project is split into four slices. Each slice is written like a course assignment: background, numbered problems, exact commands, and what to hand in by each milestone. Pick the slice that fits your hardware and interests; the lead (Sparsh) takes the Engine slice because it is the critical path and touches everything else.
 
 Read [GUIDE.md](../GUIDE.md) first, then [INTERFACES.md](../INTERFACES.md) (the contracts every slice codes against), then your slice. Set up your machine with [setup/ENVIRONMENT.md](../setup/ENVIRONMENT.md).

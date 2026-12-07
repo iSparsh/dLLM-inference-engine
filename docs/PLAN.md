@@ -189,7 +189,7 @@ The hit rates for P2 and P3 come from the trace dump (E3). **They are a report f
 |---|---|---|---|---|
 | RTX 4060 Laptop | Ada sm_89 | 256 GB/s | 8 GB | Sparsh. The main edge target. |
 | RTX 3090 | Ampere sm_86 | 936 GB/s | 24 GB | teammate (Windows + WSL2). The high-bandwidth contrast: its floor is ~3.3 ms, so overhead dominates there. |
-| RTX 4000 SFF Ada | Ada sm_89 | 280 GB/s | 20 GB | **Euler `instruction` partition.** Same architecture and similar bandwidth to the 4060, so it doubles as the reproducible edge GPU and is the GPU for teammates without one. |
+| RTX 4000 SFF Ada / Ada Generation | Ada sm_89 | ~280 GB/s | 20 GB | **Euler `instruction` partition.** Both Ada cards share the 4060's `sm_89` architecture (with slightly different TDP/boost clock profiles between SFF and full-height Ada), serving as reproducible edge GPUs on Slurm. |
 
 Euler facts, from `scripts/euler/probe_euler.sh` (job 122802):
 - `-p instruction --gres=gpu:1`, **max 45 min per job** (the course notes say 60; the partition enforces 45).
@@ -211,7 +211,7 @@ GSM8K-100 on one Euler GPU, estimated from pilot per-problem times:
 
 **Pinned environment** (from the pilot):
 - Python 3.12, `torch==2.14.1+cu130`, **`transformers==4.53.x`** (5.x breaks NVIDIA's remote code).
-- Build kernels for `sm_86` and `sm_89`.
+- Build kernels for `8.6;8.9+PTX` (`TORCH_CUDA_ARCH_LIST="8.6;8.9+PTX"` in `dllm/ops/cuda.py`). Completed RTX 4060 results and design decisions (P1/P2 implemented, P3 no-go) are documented under [`docs/report/`](report/g4-grid.md).
 
 ---
 

@@ -18,18 +18,19 @@ dllm/                     Python package (import dllm)
     __init__.py           the op registry: ops.<name>(...) and set_backend()
     reference.py          PyTorch versions of every op: the ground truth
     cuda.py               loads our compiled kernels (torch.ops.dllm.*)
-  engine/                 the driver (today: a single-pass static-cache spike, and eos_ready)
+  commit_rules.py         experimental P4 commit rules (look_ahead, StableGuess)
+  engine/                 the graph-captured decode driver (driver.py, single_pass.py, eos.py)
   golden.py               save/load saved real tensors
   trace.py                per-pass trace records
   results.py              results records + run metadata
   timing.py               CUDA-event timing, clock logging
 csrc/                     our CUDA kernels, one file per op, plus the registration file
-tests/                    pytest: every op, ours vs reference
-bench/                    microbenchmarks per op, and the end-to-end runners
-eval/                     GSM8K harness and analysis
-tools/                    download models, dump golden tensors and traces, profile the reference, smoke test
+tests/                    pytest: ops (ours vs reference), engine, eval, scripts, fixtures
+bench/                    microbenchmarks per op, end-to-end runners (waterfall, grid, llamacpp, step cost), plotters
+eval/                     GSM8K-100 harness and analysis (gsm8k, analyze, hit_rates, tie_check)
+tools/                    download models, fetch_golden.sh, dump golden tensors/traces, profile reference/engine, smoke test, ncu_kernels.sh
 scripts/euler/            Slurm jobs
-docs/                     plan, guide, interfaces, specs, setup
+docs/                     plan, guide, explainer, interfaces, specs, setup, reports (docs/report/)
 ```
 
 ## 2. Model constants
@@ -51,7 +52,7 @@ docs/                     plan, guide, interfaces, specs, setup
 
 ## 3. The ops
 
-Every op exists twice: a PyTorch version in `dllm/ops/reference.py` (the ground truth) and our CUDA version, registered as `torch.ops.dllm.<name>`. Today the CUDA versions are stubs that raise "not implemented yet", and their tests skip until they are filled in. The engine calls ops only through the registry (`reference_decode.py` and `tools/dump_golden.py` call the PyTorch ops directly on purpose, so they always produce ground truth):
+Every op exists twice: a PyTorch version in `dllm/ops/reference.py` (the ground truth) and our CUDA version, registered as `torch.ops.dllm.<name>`. All five production ops plus `example_axpy` are implemented under `csrc/` and verified against the PyTorch ground truth in `tests/test_ops.py`. The engine calls ops only through the registry (`reference_decode.py` and `tools/dump_golden.py` call the PyTorch ops directly on purpose, so they always produce ground truth):
 
 ```python
 from dllm import ops
@@ -173,10 +174,10 @@ Every timed or graded run appends JSON lines to `results/<experiment>/<run_id>.j
 
 ```json
 // meta: written once per run
-{"run_id": "...", "git_sha": "...", "host": "...", "gpu": "NVIDIA GeForce RTX 4060 Laptop GPU",
+{"run_id": "...", "git_sha": "...", "git_dirty": false, "host": "...", "gpu": "NVIDIA GeForce RTX 4060 Laptop GPU",
  "driver": "...", "torch": "...", "clocks": {"sm_mhz": 2370, "mem_mhz": 8001, "power_limit_w": 80},
  "power_profile": "performance" | null, "ac_online": true | false | null,
- "engine": "reference" | "ours" | "llamacpp" | "hf", "model": "dllm" | "ar",
+ "slurm_job_id": null, "engine": "reference" | "ours" | "llamacpp" | "hf", "model": "dllm" | "ar",
  "tau": 0.9, "block_size": 32, "sub_block": 8, "ops": {"block_attention": "ours", ...}}
  // one row per prompt (dLLM engine runs may add p2_attempts and p2_hits)
 {"run_id": "...", "prompt_id": "gsm8k-0042", "prompt_tokens": 112, "gen_tokens": 231,

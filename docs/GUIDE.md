@@ -96,8 +96,8 @@ The same driver also runs the normal model (Qwen2.5-1.5B-Instruct) as a block si
 
 Each kernel replaces a cluster of slow PyTorch operations with one CUDA kernel. You don't need to understand the model to write them: each has a precise input, a precise output, a PyTorch version to check against, and real input tensors saved from the model to test on.
 
-**K1, parallel selection.** Input: the logits for the current block positions (up to 32 rows × 151,936 columns), the mask of which slots are still blank, τ. Output: the updated tokens, the updated mask, and a "block done?" / "end of text?" flag.
-- For each row, find the largest logit (that's the guess) and the sum of exp(logit − max). Then the guess's probability is 1 / that sum, with no full softmax needed.
+**K1, parallel selection.** Inputs: the logits for the current block (up to 32 rows × 151,936 columns), the 32-token block buffer `tokens`, the active `window` (`[start, end)` device tensor), `tau`, and `mask_id` (logits row `max(i - 1, 0)` predicts slot `i`). Output: `tokens` updated in place and a 3-element int32 tensor `stats = [n_committed, window_done, block_done]`; end-of-text is checked separately by the graph-safe `eos_ready` op (`dllm/engine/eos.py`). Probabilities and `tau` are rounded to BF16 before the strict `>` comparison, with leftmost tie-breaking on forced commits.
+- Conceptually, for each row, finding the max logit and `sum(exp(logit - max))` yields the argmax probability `1 / sum` without writing a full 151,936-wide probability table.
 - Then apply τ, force-commit the single most confident blank, and write the tokens.
 - This is a big parallel reduction plus a small decision step, entirely on the GPU, with no CPU round trip.
 
@@ -142,7 +142,7 @@ The headline is our dLLM engine against llama.cpp. We also build an **ablation w
 **Hardware.** Three GPUs:
 - the RTX 4060 Laptop (the main target)
 - an RTX 3090 (desktop, ~3.6× the memory bandwidth, so overheads matter more there)
-- Euler's RTX 4000 SFF Ada (the same chip generation as the laptop at a similar bandwidth, so anyone can reproduce our results on it)
+- Euler's `instruction` Ada GPUs (`RTX 4000 SFF Ada` and `RTX 4000 Ada Generation`, matching the `sm_89` laptop architecture at similar memory bandwidth, though SFF and full-height cards differ slightly in TDP/boost clocks)
 
 ## 9. How the pieces fit together
 
@@ -178,6 +178,8 @@ The pieces of work, and what each one hands to the others:
 Every piece can start right away. Kernels test on saved or random tensors, accuracy and measurement run on the reference code, and strategy analysis uses traces from the reference code. The seams (the op signatures, the saved-tensor format, the trace format, the results format, the Euler job template) get pinned down before anyone writes much code, so nobody waits on anybody.
 
 ## 10. Timeline
+
+> **Status:** M1–M3 milestones and the G4 RTX 4060 evaluation are implemented on `main`. See [G4 Grid](report/g4-grid.md), [Waterfall](report/waterfall.md), [P1/P2/P3](report/p1-p2-p3.md), [Step Cost](report/step-cost.md), and [Accuracy](report/accuracy.md) for current results.
 
 | When | What |
 |---|---|
