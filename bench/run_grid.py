@@ -21,7 +21,7 @@ import sys
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
-from dllm.results import ac_online, power_profile
+from dllm.results import check_power
 
 GRID_SPECS = [
     ("dllm_ref_tau1.0", "dllm", "reference", 1.0, False, False),
@@ -65,17 +65,7 @@ class GridSummary:
 
 def check_laptop_power(skip: bool) -> None:
     """Enforce AC mains and performance profile on laptops unless --skip-power-check."""
-    if skip:
-        return
-    ac = ac_online()
-    prof = power_profile()
-    if ac is False:
-        raise RuntimeError("Refusing to benchmark on battery (ac_online=False). Plug in AC or pass --skip-power-check.")
-    if prof is not None and prof != "performance":
-        raise RuntimeError(
-            f"Expected power profile 'performance', found {prof!r}. "
-            "Switch profile or pass --skip-power-check."
-        )
+    check_power(skip=skip, require_ac=False)
 
 
 def build_bench_cmd(
@@ -149,15 +139,16 @@ def load_runs(out_dir: Path) -> list[tuple[dict, list[dict]]]:
 def summarize_grid(out_dir: Path) -> list[GridSummary]:
     """Aggregate repeat runs per (suite, tag), deduplicating to the latest run per repeat."""
     runs = load_runs(out_dir)
-    # Deduplicate by (suite, tag, repeat), keeping the latest run if re-run.
-    by_key: dict[tuple[str, str, int | None], tuple[dict, list[dict]]] = {}
-    for meta, rows in runs:
+    # Deduplicate by (suite, tag, repeat) when repeat is set, keeping the latest run.
+    by_key: dict[tuple[str, str, int | str], tuple[dict, list[dict]]] = {}
+    for idx, (meta, rows) in enumerate(runs):
         tag = meta.get("tag")
         if not tag:
             continue
         suite = meta.get("suite") or ("prose" if str(tag).startswith("prose__") else "gsm8k")
-        key = (suite, str(tag), meta.get("repeat"))
-        by_key[key] = (meta, rows)
+        rep = meta.get("repeat")
+        rep_key: int | str = int(rep) if rep is not None else f"__none_{idx}"
+        by_key[(suite, str(tag), rep_key)] = (meta, rows)
 
     grouped: dict[tuple[str, str], list[tuple[dict, list[dict]]]] = {}
     for (suite, tag, _), item in by_key.items():
@@ -173,6 +164,17 @@ def summarize_grid(out_dir: Path) -> list[GridSummary]:
 
     for suite, tag in sorted(grouped, key=sort_key):
         items = grouped[(suite, tag)]
+        ref_meta, ref_rows = items[0]
+        ref_ids = tuple(str(r["prompt_id"]) for r in ref_rows if "prompt_id" in r)
+        for meta, rows in items[1:]:
+            ids = tuple(str(r["prompt_id"]) for r in rows if "prompt_id" in r)
+            if len(rows) != len(ref_rows) or (ids and ref_ids and ids != ref_ids):
+                raise ValueError(f"{tag}: repeat prompt slice mismatch")
+            for field in ("tau", "max_new_tokens", "capacity", "gpu"):
+                if meta.get(field) != ref_meta.get(field):
+                    raise ValueError(
+                        f"{tag}: repeat {field} mismatch ({ref_meta.get(field)!r} vs {meta.get(field)!r})"
+                    )
         repeat_tok_s: list[float] = []
         repeat_ms: list[float] = []
         repeat_ms_pass: list[float] = []

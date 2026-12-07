@@ -7,6 +7,7 @@ The GPU paths of both tools are checked by running them on NVIDIA hardware.
 import importlib.util
 import json
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -61,7 +62,7 @@ check_step_parity = load_tool("check_step_parity")
         ("void gemv2T_kernel_val<int, int, __nv_bfloat16>", "gemm_cublas"),
         ("void at::native::CatArrayBatchedCopy<bfloat16, unsigned int, 3, 128, 1>", "other"),
         ("void at::native::elementwise_kernel<128, 2, direct_copy_kernel_cuda>", "other"),
-        ("void at::native::reduce_kernel<512, 1, ReduceOp<float, MeanOps<float>>>", "other"),
+        ("void at::native::reduce_kernel<512, 1, ReduceOp<float, MeanOps<float>>>", "rmsnorm"),
         ("Memset (Device)", "other"),
     ],
 )
@@ -240,58 +241,64 @@ def test_script_runs_from_the_command_line(name: str) -> None:
 
 
 @pytest.mark.parametrize(
-    "arguments",
+    ("arguments", "err_pattern"),
     [
-        ["--model", "gpt"],
-        ["--ours", "no_such_op"],
-        ["--L", "8"],  # fewer rows than a dLLM block
-        ["--L", "2000", "--capacity", "1024"],
-        ["--model", "ar", "--L", "0"],
-        ["--bucket", "0"],
-        ["--profile-passes", "0"],
-        ["--timing-iters", "5"],  # dllm.timing.benchmark needs at least 20
-        ["--tau", "high"],
-        ["--no-such-flag"],
-        [],  # valid, but there is no GPU in this test
+        (["--model", "gpt"], r"invalid choice"),
+        (["--ours", "no_such_op"], r"--ours takes ops"),
+        (["--L", "8"], r"--L must be between"),
+        (["--L", "2000", "--capacity", "1024"], r"--L must be between"),
+        (["--model", "ar", "--L", "0"], r"--L must be between"),
+        (["--bucket", "0"], r"--bucket must be positive"),
+        (["--profile-passes", "0"], r"--profile-passes must be at least 1"),
+        (["--timing-iters", "5"], r"--timing-iters must be at least 20"),
+        (["--tau", "high"], r"invalid float value"),
+        (["--no-such-flag"], r"unrecognized arguments"),
+        ([], r"CUDA device"),
     ],
 )
 def test_profile_engine_rejects_bad_arguments(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture, arguments: list[str]
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture,
+    arguments: list[str],
+    err_pattern: str,
 ) -> None:
     monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
     with pytest.raises(SystemExit) as stop:
         run_main(monkeypatch, profile_engine, arguments)
     assert stop.value.code == 2
-    assert capsys.readouterr().err.strip()
+    assert re.search(err_pattern, capsys.readouterr().err, re.I)
 
 
 @pytest.mark.parametrize(
-    "arguments",
+    ("arguments", "err_pattern"),
     [
-        [],  # --ours is required
-        ["--ours", ""],
-        ["--ours", "no_such_op"],
-        [*PARITY_ARGS, "--model", "gpt"],
-        [*PARITY_ARGS, "--tau", "1.5"],
-        [*PARITY_ARGS, "--prompt-index", "-1"],
-        [*PARITY_ARGS, "--prompt-index", "1000"],
-        [*PARITY_ARGS, "--max-new-tokens", "8"],  # fewer than one dLLM block
-        [*PARITY_ARGS, "--model", "ar", "--max-new-tokens", "0"],
-        [*PARITY_ARGS, "--capacity", "8"],
-        [*PARITY_ARGS, "--bogus"],
-        PARITY_ARGS,  # valid, but there is no GPU in this test
-        ["--ours", "all"],
+        ([], r"--ours"),
+        (["--ours", ""], r"must name at least one op"),
+        (["--ours", "no_such_op"], r"--ours takes ops"),
+        ([*PARITY_ARGS, "--model", "gpt"], r"invalid choice"),
+        ([*PARITY_ARGS, "--tau", "1.5"], r"--tau"),
+        ([*PARITY_ARGS, "--prompt-index", "-1"], r"--prompt-index"),
+        ([*PARITY_ARGS, "--prompt-index", "1000"], r"--prompt-index"),
+        ([*PARITY_ARGS, "--max-new-tokens", "8"], r"--max-new-tokens"),
+        ([*PARITY_ARGS, "--model", "ar", "--max-new-tokens", "0"], r"--max-new-tokens"),
+        ([*PARITY_ARGS, "--capacity", "8"], r"--capacity"),
+        ([*PARITY_ARGS, "--bogus"], r"unrecognized arguments"),
+        (PARITY_ARGS, r"CUDA device"),
+        (["--ours", "all"], r"CUDA device"),
     ],
 )
 def test_check_step_parity_rejects_bad_arguments(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture, arguments: list[str]
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture,
+    arguments: list[str],
+    err_pattern: str,
 ) -> None:
     monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
     monkeypatch.chdir(ROOT)
     with pytest.raises(SystemExit) as stop:
         run_main(monkeypatch, check_step_parity, arguments)
     assert stop.value.code == 2
-    assert capsys.readouterr().err.strip()
+    assert re.search(err_pattern, capsys.readouterr().err, re.I)
 
 
 def test_missing_cuda_is_the_reported_reason(

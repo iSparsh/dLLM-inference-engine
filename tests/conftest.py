@@ -13,7 +13,7 @@ def checkpoint(request: pytest.FixtureRequest) -> tuple:
         pytest.skip("CUDA required for model parity")
     try:
         loaded = load(getattr(request, "param", "dllm"), local_only=True)
-    except LocalEntryNotFoundError:
+    except (LocalEntryNotFoundError, OSError):
         pytest.skip("Download the model checkpoint before running model parity tests")
     try:
         yield loaded

@@ -184,7 +184,7 @@ Every timed or graded run appends JSON lines to `results/<experiment>/<run_id>.j
  "p2_attempts": 5, "p2_hits": 5, "pred": "18", "gold": "18", "correct": true}
 ```
 
-Tokens are counted up to and including the first stop token, for both models. Charts read only these files. `power_limit_w` may be `null` when the driver doesn't report it. `power_profile` (from `powerprofilesctl get`) and `ac_online` (any mains supply in `/sys/class/power_supply` reporting online) are `null` when the system does not expose them, so check them alongside `clocks` before comparing laptop runs.
+Tokens are counted up to and including the first stop token, for both models. Note that `eval/gsm8k.py` reports post-prefill forward `passes` alongside a `prefill_passes` field (`1` when `model == "ar"` or `prompt_tokens > 32`, else `0`), whereas `bench/bench_generate.py` reports total `passes` including prefill. Charts read only these files. `power_limit_w` may be `null` when the driver doesn't report it. `power_profile` (from `powerprofilesctl get`) and `ac_online` (any mains supply in `/sys/class/power_supply` reporting online) are `null` when the system does not expose them, so check them alongside `clocks` before comparing laptop runs.
 
 ## 7. GSM8K subset
 

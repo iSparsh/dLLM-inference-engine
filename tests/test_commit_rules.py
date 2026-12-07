@@ -65,3 +65,17 @@ def test_stable_guess_does_not_compare_across_blocks() -> None:
     rule(denoise_pass(1, 5), logits, tokens)
 
     assert tokens.tolist() == [7, MASK]
+
+
+def test_commit_rules_support_bfloat16_logits() -> None:
+    tokens = torch.tensor([7, MASK, MASK, MASK])
+    logits = logits_predicting([(1, 0.99), (2, 0.99), (3, 0.9)]).to(torch.bfloat16)
+    look_ahead(0.98)(denoise_pass(0, 0), logits, tokens)
+    assert tokens.tolist() == [7, MASK, 2, MASK]
+
+    rule = StableGuess(0.5)
+    t2 = torch.tensor([7, MASK, MASK, MASK])
+    first = logits_predicting([(1, 0.6), (2, 0.6), (3, 0.6)]).to(torch.bfloat16)
+    rule(denoise_pass(0, 0), first, t2)
+    rule(denoise_pass(0, 1), first, t2)
+    assert t2.tolist() == [7, 1, MASK, MASK]

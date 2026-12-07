@@ -3,14 +3,14 @@
     "gpu": "NVIDIA GeForce RTX 4060 Laptop GPU",
     "driver": "620.85.02",
     "clocks": {
-      "sm_mhz": 210,
-      "mem_mhz": 405,
+      "sm_mhz": 2520,
+      "mem_mhz": 8001,
       "power_limit_w": null,
       "default_power_limit_w": 80.0
     },
     "power_profile": "performance",
     "ac_online": true,
-    "git_sha": "d8eb6a5af5b08b11f52a3b65227ef585cf459f9f",
+    "git_sha": "6a274cfa3490b6acbe9d64971a0e9225cf4eb44c",
     "repeats": 5,
     "flash_attn": 1,
     "n_gpu_layers": 99
@@ -24,26 +24,26 @@
     "n_gpu_layers": 99,
     "pp128": {
       "n_prompt": 128,
-      "avg_ts": 6169.23,
-      "stddev_ts": 267.19,
+      "avg_ts": 6180.79,
+      "stddev_ts": 252.93,
       "samples_ts": [
-        5691.32,
-        6281.83,
-        6293.23,
-        6290.21,
-        6289.58
+        5728.67,
+        6279.84,
+        6292.59,
+        6296.34,
+        6306.53
       ]
     },
     "tg128": {
       "n_gen": 128,
-      "avg_ts": 75.68,
+      "avg_ts": 75.7,
       "stddev_ts": 0.03,
       "samples_ts": [
-        75.65,
-        75.74,
         75.67,
+        75.7,
+        75.75,
         75.68,
-        75.67
+        75.69
       ]
     }
   },
@@ -56,26 +56,26 @@
     "n_gpu_layers": 99,
     "pp128": {
       "n_prompt": 128,
-      "avg_ts": 5909.69,
-      "stddev_ts": 104.01,
+      "avg_ts": 6381.62,
+      "stddev_ts": 492.44,
       "samples_ts": [
-        5725.03,
-        5976.54,
-        5949.96,
-        5954.78,
-        5942.13
+        5500.8,
+        6592.21,
+        6606.4,
+        6610.41,
+        6598.27
       ]
     },
     "tg128": {
       "n_gen": 128,
-      "avg_ts": 75.2,
-      "stddev_ts": 1.18,
+      "avg_ts": 75.69,
+      "stddev_ts": 0.04,
       "samples_ts": [
-        73.09,
-        75.71,
-        75.71,
-        75.76,
-        75.72
+        75.66,
+        75.65,
+        75.69,
+        75.7,
+        75.76
       ]
     }
   }

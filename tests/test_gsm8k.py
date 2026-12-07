@@ -1,8 +1,9 @@
 import sys
+from pathlib import Path
 
 import pytest
 
-from eval.gsm8k import extract_answer, is_correct, main
+from eval.gsm8k import extract_answer, is_correct, main, prefill_passes
 
 
 @pytest.mark.parametrize(
@@ -47,21 +48,47 @@ def test_is_correct(predicted: str | None, gold: str, expected: bool) -> None:
 
 
 @pytest.mark.parametrize(
-    "arguments",
+    ("arguments", "err_substr"),
     [
-        ["--limit", "0"],
-        ["--model", "ar", "--stable-guess", "0.8"],
-        ["--model", "dllm", "--max-new-tokens", "16"],
-        ["--model", "ar", "--max-new-tokens", "0"],
-        ["--ours", "silu_mul"],
-        ["--engine", "ours", "--look-ahead", "0.9"],
-        ["--engine", "ours", "--ours", "no_such_op"],
+        (["--limit", "0"], "--limit"),
+        (["--model", "ar", "--stable-guess", "0.8"], "--stable-guess"),
+        (["--model", "dllm", "--max-new-tokens", "16"], "--max-new-tokens"),
+        (["--model", "ar", "--max-new-tokens", "0"], "--max-new-tokens"),
+        (["--ours", "silu_mul"], "--ours"),
+        (["--engine", "ours", "--look-ahead", "0.9"], "--look-ahead"),
+        (["--engine", "ours", "--ours", "no_such_op"], "--ours"),
+        (["--engine", "reference", "--no-p1"], "--no-p1"),
+        (["--engine", "reference", "--p2"], "--p2"),
+        (["--engine", "reference", "--packed-qkv"], "--packed-qkv"),
+        (["--engine", "reference", "--bucket", "256"], "--bucket"),
     ],
 )
 def test_main_rejects_settings_that_cannot_run(
-    monkeypatch: pytest.MonkeyPatch, arguments: list[str]
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    arguments: list[str],
+    err_substr: str,
 ) -> None:
     monkeypatch.setattr(sys, "argv", ["gsm8k.py", *arguments])
 
     with pytest.raises(SystemExit):
         main()
+    assert err_substr in capsys.readouterr().err
+
+
+def test_prefill_passes_and_tie_check_model_guard(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import json
+    from eval import tie_check
+
+    assert prefill_passes("ar", 10) == 1
+    assert prefill_passes("dllm", 32) == 0
+    assert prefill_passes("dllm", 33) == 1
+
+    eng = tmp_path / "e.jsonl"
+    ref = tmp_path / "r.jsonl"
+    eng.write_text('{"prompt_id":"a","token_ids":[1]}\n')
+    ref.write_text('{"prompt_id":"a","token_ids":[2]}\n')
+    eng.with_suffix(".meta.json").write_text(json.dumps({"model": "dllm"}))
+    monkeypatch.setattr(sys, "argv", ["tie_check.py", str(eng), str(ref)])
+    with pytest.raises(ValueError, match="only supports model='ar'"):
+        tie_check.main()

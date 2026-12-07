@@ -14,19 +14,28 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import subprocess
 import time
 from pathlib import Path
 
 from dllm.prompts import INSTRUCTION
-from dllm.results import ac_online, git_sha, power_profile
+from dllm.results import ac_online, check_power, git_sha, power_profile
 from dllm.timing import gpu_state
 
-DEFAULT_LLAMA_BENCH = "/home/sparsh/Documents/ece759-plan-tests/llama.cpp/build/bin/llama-bench"
-DEFAULT_LLAMA_CLI = "/home/sparsh/Documents/ece759-plan-tests/llama.cpp/build/bin/llama-cli"
-DEFAULT_BF16_GGUF = "/home/sparsh/Documents/ece759-plan-tests/gguf/qwen2.5-1.5b-instruct-bf16.gguf"
-DEFAULT_F16_GGUF = "/home/sparsh/Documents/ece759-plan-tests/gguf/qwen2.5-1.5b-instruct-f16.gguf"
+DEFAULT_LLAMA_BENCH = os.environ.get(
+    "LLAMA_BENCH", "/home/sparsh/Documents/ece759-plan-tests/llama.cpp/build/bin/llama-bench"
+)
+DEFAULT_LLAMA_CLI = os.environ.get(
+    "LLAMA_CLI", "/home/sparsh/Documents/ece759-plan-tests/llama.cpp/build/bin/llama-cli"
+)
+DEFAULT_BF16_GGUF = os.environ.get(
+    "LLAMA_BF16_GGUF", "/home/sparsh/Documents/ece759-plan-tests/gguf/qwen2.5-1.5b-instruct-bf16.gguf"
+)
+DEFAULT_F16_GGUF = os.environ.get(
+    "LLAMA_F16_GGUF", "/home/sparsh/Documents/ece759-plan-tests/gguf/qwen2.5-1.5b-instruct-f16.gguf"
+)
 
 _TIMING_LINE_RE = re.compile(
     r"\[\s*Prompt:\s*([0-9.]+)\s*t/s\s*\|\s*Generation:\s*([0-9.]+)\s*t/s\s*\]"
@@ -119,13 +128,7 @@ def parse_llama_cli_verbose(output: str) -> dict:
 
 
 def check_laptop_power(skip: bool) -> None:
-    if skip:
-        return
-    if ac_online() is False:
-        raise RuntimeError("Refusing to benchmark llama.cpp on battery. Pass --skip-power-check to override.")
-    prof = power_profile()
-    if prof is not None and prof != "performance":
-        raise RuntimeError(f"Expected power profile 'performance', got {prof!r}")
+    check_power(skip=skip, require_ac=False)
 
 
 def run_llama_bench(bin_path: str, gguf_path: str, repeats: int) -> dict:
@@ -217,6 +220,9 @@ def main() -> None:
     out_path = Path("results") / a.out_dir
     out_path.mkdir(parents=True, exist_ok=True)
 
+    # Warm GPU via llama-bench before sampling clocks so boosted SM/memory clocks are recorded.
+    bf16_res = run_llama_bench(a.llama_bench, a.bf16_gguf, a.repeats)
+    f16_res = run_llama_bench(a.llama_bench, a.f16_gguf, a.repeats)
     bench_summary = {
         "meta": {
             **gpu_state(),
@@ -227,13 +233,15 @@ def main() -> None:
             "flash_attn": 1,
             "n_gpu_layers": 99,
         },
-        "bf16": run_llama_bench(a.llama_bench, a.bf16_gguf, a.repeats),
-        "f16": run_llama_bench(a.llama_bench, a.f16_gguf, a.repeats),
+        "bf16": bf16_res,
+        "f16": f16_res,
     }
     (out_path / "llama_bench.json").write_text(json.dumps(bench_summary, indent=2) + "\n")
     print(json.dumps(bench_summary, indent=2))
 
     if a.no_real_prompts:
+        for stale in ("llama_cli_prompts.jsonl", "llama_cli_prompts.meta.json"):
+            (out_path / stale).unlink(missing_ok=True)
         return
 
     rows: list[dict] = []

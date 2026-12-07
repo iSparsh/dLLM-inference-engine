@@ -32,8 +32,11 @@ def _collect_points(dirs: list[Path]) -> list[dict]:
     for d in dirs:
         if d.exists():
             meta_paths.extend(d.glob("*.meta.json"))
-    for meta_path in sorted(meta_paths, key=lambda p: p.stat().st_mtime):
+    entries: list[tuple[str, str, Path, dict]] = []
+    for meta_path in sorted(meta_paths, key=lambda p: p.name):
         meta = json.loads(meta_path.read_text())
+        entries.append((meta.get("git_sha") or "", meta_path.name, meta_path, meta))
+    for _, _, meta_path, meta in sorted(entries, key=lambda item: (item[0], item[1])):
         if meta.get("stable_guess") is not None or meta.get("look_ahead") is not None:
             continue
         model = meta.get("model")
@@ -46,7 +49,7 @@ def _collect_points(dirs: list[Path]) -> list[dict]:
         )
         if model == "ar" and engine == "reference":
             series = "ar_ref"
-        elif model == "ar" and engine == "ours":
+        elif model == "ar" and engine == "ours" and five_ops_on and meta.get("packed_qkv"):
             series = "ar_ours"
         elif model == "dllm" and engine == "reference":
             series = "dllm_ref"
@@ -56,6 +59,7 @@ def _collect_points(dirs: list[Path]) -> list[dict]:
             and five_ops_on
             and meta.get("packed_qkv")
             and meta.get("p2")
+            and meta.get("early_stop") is not False
         ):
             series = "dllm_g4"
         elif (
@@ -64,6 +68,7 @@ def _collect_points(dirs: list[Path]) -> list[dict]:
             and five_ops_on
             and meta.get("packed_qkv")
             and not meta.get("p2")
+            and meta.get("early_stop") is not False
         ):
             series = "dllm_g2_nop2"
         else:

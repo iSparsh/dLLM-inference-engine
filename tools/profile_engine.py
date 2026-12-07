@@ -28,7 +28,7 @@ from pathlib import Path
 CATEGORY_NEEDLES = [
     ("attention", ["block_attention", "k2_combine", "flash", "fmha", "sdpa", "attention"]),
     ("rope_kv", ["rope_kv_write", "index_copy"]),
-    ("rmsnorm", ["rms_vec", "rms_kernel", "rmsnorm", "norm", "rsqrt"]),
+    ("rmsnorm", ["rms_vec", "rms_kernel", "rmsnorm", "norm", "rsqrt", "meanops"]),
     ("silu_mul", ["silu_vec", "silu_mul", "silu"]),
     (
         "selection_eos",

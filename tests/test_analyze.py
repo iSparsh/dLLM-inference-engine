@@ -209,3 +209,74 @@ def test_compare_engine_rejects_mismatched_runs(
 
     with pytest.raises(ValueError, match="same model, decoding settings and problem IDs"):
         compare_engine(reference, engine)
+
+
+def test_compare_engine_rejects_mismatched_gpu(tmp_path: Path) -> None:
+    rows = [graded_row("a", [1], True)]
+    reference = write_engine_run(tmp_path, "ref", "reference", rows, gpu="GPU A")
+    engine = write_engine_run(tmp_path, "ours", "ours", rows, gpu="GPU B")
+
+    with pytest.raises(ValueError, match="different GPUs"):
+        compare_engine(reference, engine)
+
+
+def test_analyze_main_skips_empty_commit_rule_chart_and_creates_dir(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import sys
+    from eval import analyze
+
+    res_dir = tmp_path / "runs"
+    res_dir.mkdir()
+    for uid, tau, tokens in [("r1", 1.0, 20), ("r2", 0.9, 40)]:
+        write_meta(res_dir, uid, tau=tau)
+        (res_dir / f"{uid}.jsonl").write_text(
+            json.dumps(
+                {
+                    "prompt_id": "gsm8k-0001",
+                    "correct": True,
+                    "text": "#### 4",
+                    "gen_tokens": tokens,
+                    "passes": 20,
+                    "ms_total": 500.0,
+                }
+            )
+            + "\n"
+        )
+    charts_dir = tmp_path / "nested" / "charts"
+    monkeypatch.setattr(sys, "argv", ["analyze.py", str(res_dir), "--charts", str(charts_dir)])
+    analyze.main()
+    out = capsys.readouterr().out
+    assert (charts_dir / "speed-vs-accuracy.png").exists()
+    assert not (charts_dir / "commit-rules.png").exists()
+    assert "Skipping commit-rules chart" in out
+
+
+def test_engine_check_includes_options_and_rejects_reference(tmp_path: Path) -> None:
+    import sys
+    from eval import engine_check
+
+    ref_dir, eng_dir = tmp_path / "ref", tmp_path / "eng"
+    ref_dir.mkdir()
+    eng_dir.mkdir()
+    write_meta(ref_dir, "ref", ops={})
+    (ref_dir / "ref.jsonl").write_text(
+        json.dumps({"prompt_id": "a", "token_ids": [1], "correct": True, "text": "x", "ms_total": 100.0}) + "\n"
+    )
+    write_meta(eng_dir, "eng", engine="reference", ops={})
+    (eng_dir / "eng.jsonl").write_text(
+        json.dumps({"prompt_id": "a", "token_ids": [1], "correct": True, "text": "x", "ms_total": 100.0}) + "\n"
+    )
+    old_argv = sys.argv
+    sys.argv = ["engine_check.py", str(eng_dir), str(ref_dir)]
+    try:
+        with pytest.raises(ValueError, match="only engine='ours'"):
+            engine_check.main()
+    finally:
+        sys.argv = old_argv
+
+    run = engine_check.Run(
+        {"model": "dllm", "tau": 0.9, "ops": {"select_commit": "ours"}, "packed_qkv": True, "p2": True},
+        {},
+    )
+    assert "packed_qkv" in run.our_kernels and "p2" in run.our_kernels

@@ -27,7 +27,16 @@ class Run(NamedTuple):
     @property
     def our_kernels(self) -> str:
         names = [name for name, backend in self.meta["ops"].items() if backend == "ours"]
-        return ", ".join(names) or "none"
+        base = ", ".join(names) or "none"
+        flags: list[str] = []
+        if self.meta.get("packed_qkv"):
+            flags.append("packed_qkv")
+        if self.meta["model"] == "dllm":
+            if self.meta.get("p2"):
+                flags.append("p2")
+            if self.meta.get("early_stop") is False:
+                flags.append("no-p1")
+        return f"{base} [{', '.join(flags)}]" if flags else base
 
     @property
     def seconds_per_problem(self) -> float:
@@ -51,7 +60,9 @@ def load_runs(results_folder: Path) -> list[Run]:
     for meta_path in sorted(results_folder.glob("*.meta.json")):
         meta = json.loads(meta_path.read_text())
         rows_path = meta_path.with_name(f"{meta['run_id']}.jsonl")
-        rows = [json.loads(line) for line in rows_path.read_text().splitlines()]
+        if not rows_path.exists():
+            raise ValueError(f"{meta_path} has no rows; delete it or rerun that job.")
+        rows = [json.loads(line) for line in rows_path.read_text().splitlines() if line.strip()]
         graded = {
             row["prompt_id"]: {**row, "correct": final_grade(row, hand_grades)}
             for row in rows
@@ -122,9 +133,22 @@ def main() -> None:
     args = parser.parse_args()
 
     reference_runs = load_runs(args.reference_results)
+    engine_runs = [
+        run for run in load_runs(args.engine_results)
+    ]
+    non_ours = [run.meta.get("run_id") for run in engine_runs if run.meta.get("engine") != "ours"]
+    if non_ours:
+        raise ValueError(f"{args.engine_results} must contain only engine='ours' runs; found {non_ours}.")
     engine_runs = sorted(
-        load_runs(args.engine_results),
-        key=lambda run: (run.meta["model"] != "ar", run.our_kernels),
+        engine_runs,
+        key=lambda run: (
+            run.meta["model"] != "ar",
+            -(run.meta.get("tau") or 0.0),
+            bool(run.meta.get("packed_qkv")),
+            bool(run.meta.get("p2")),
+            run.meta.get("early_stop") is not False,
+            run.our_kernels,
+        ),
     )
     print(
         "| Setting | Our kernels | Identical token ids | Correct, reference → engine "

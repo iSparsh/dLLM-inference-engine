@@ -320,10 +320,12 @@ def draw_threshold_chart(runs: list[Run], chart_path: Path) -> None:
     figure.savefig(chart_path, dpi=200)
 
 
-def draw_commit_rule_chart(runs: list[Run], chart_path: Path) -> None:
-    """Each commit rule against the plain-threshold curve."""
+def draw_commit_rule_chart(runs: list[Run], chart_path: Path) -> bool:
+    """Each commit rule against the plain-threshold curve. Return False when skipped."""
     plain = plain_threshold_runs(runs)
     with_rule = [run for run in runs if run.commit_rule]
+    if not with_rule:
+        return False
     figure, axes = plt.subplots(figsize=(7, 5.5))
     plot_threshold_line(axes, plain, MUTED_COLOR, "dLLM, plain threshold")
     plot_points(axes, with_rule, COMMIT_RULE_COLOR, "^", "dLLM, τ = 0.9 + commit rule")
@@ -339,6 +341,7 @@ def draw_commit_rule_chart(runs: list[Run], chart_path: Path) -> None:
     style_axes(axes, "Commit rules vs. lowering τ", runs[0].gpu)
     figure.tight_layout()
     figure.savefig(chart_path, dpi=200)
+    return True
 
 
 def compare_engine(reference_path: Path, engine_path: Path) -> None:
@@ -350,6 +353,8 @@ def compare_engine(reference_path: Path, engine_path: Path) -> None:
     engine_meta = json.loads(engine_path.read_text())
     if reference_meta["engine"] != "reference" or engine_meta["engine"] != "ours":
         raise ValueError("Pass the reference run first and the engine run second.")
+    if reference.gpu != engine.gpu:
+        raise ValueError(f"Runs used different GPUs: {reference.gpu!r} vs {engine.gpu!r}.")
     if (
         reference.model != engine.model
         or reference.tau != engine.tau
@@ -401,11 +406,16 @@ def main() -> None:
     runs = load_runs(args.results)
     print_settings_table(runs)
     print_paired_table(runs)
+    args.charts.mkdir(parents=True, exist_ok=True)
     threshold_chart = args.charts / "speed-vs-accuracy.png"
     commit_rule_chart = args.charts / "commit-rules.png"
     draw_threshold_chart(runs, threshold_chart)
-    draw_commit_rule_chart(runs, commit_rule_chart)
-    print(f"\n{threshold_chart}\n{commit_rule_chart}")
+    wrote_commit_chart = draw_commit_rule_chart(runs, commit_rule_chart)
+    print(f"\n{threshold_chart}")
+    if wrote_commit_chart:
+        print(commit_rule_chart)
+    else:
+        print("Skipping commit-rules chart: no commit-rule runs found.")
 
 
 if __name__ == "__main__":

@@ -11,7 +11,7 @@ Measured from per-pass traces of the reference decoder on the first 30 GSM8K-100
 | Passes P2 would save | 6.0% | 7.7% | |
 | **P3 hit rate, best rule** | **47.3%** | **35.5%** | ≥ 40% |
 | Passes where P3 can apply (`f`) | 67.0% | 56.1% | |
-| P3 expected speedup, at best | 1.29× | 1.17× | |
+| P3 expected speedup, at best | 1.30× | 1.18× | |
 
 ## P2: yes
 
@@ -29,7 +29,7 @@ A hit means the predicted slots and tokens equal exactly what the next pass comm
 | Same guess at `t−2` and `t−1` with rising confidence | 32.5% | 28.6% |
 
 - **The simplest rule is as good as any.** None of the rules that try to anticipate rising confidence beats "predict the single most confident slot" by more than one point. That rule can only be right when the next pass commits one slot, which is 71.5% of applicable passes at τ = 0.9 and 60.0% at τ = 0.7.
-- **The speedup figures are upper bounds.** They use `(1 + h·f) / (1 + c)` with `c` = 2.2%, the pilot's cuBLAS estimate for a 64-row pass on the 4060. The real two-branch pass also does extra attention and selection work.
+- **The speedup figures are upper bounds.** They charge `c` = 2.2% (the pilot's cuBLAS estimate for a 64-row pass on the 4060) only on the `f` fraction of passes where P3 applies, using `(1 + h·f) / (1 + f·c)`. The real two-branch pass also does extra attention, dual scratch K/V, and verification work (evaluated further against measured `c(L)` in [p1-p2-p3.md](p1-p2-p3.md)).
 - **`f` is counted over all passes,** commit passes included; a pass is applicable when it is not the first pass of its window.
 
 ## Limits

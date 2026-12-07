@@ -8,7 +8,7 @@ import hashlib
 import json
 from pathlib import Path
 
-HAND_GRADES = Path("eval/hand_grades.jsonl")
+HAND_GRADES = Path(__file__).resolve().parents[1] / "eval/hand_grades.jsonl"
 
 
 def text_sha256(text: str) -> str:
@@ -16,8 +16,17 @@ def text_sha256(text: str) -> str:
 
 
 def load_hand_grades(path: Path = HAND_GRADES) -> dict[tuple[str, str], bool]:
-    entries = [json.loads(line) for line in path.read_text().splitlines()]
-    return {(entry["prompt_id"], entry["text_sha256"]): entry["correct"] for entry in entries}
+    grades: dict[tuple[str, str], bool] = {}
+    for line in path.read_text().splitlines():
+        if not line.strip():
+            continue
+        entry = json.loads(line)
+        key = (entry["prompt_id"], entry["text_sha256"])
+        val = bool(entry["correct"])
+        if key in grades and grades[key] != val:
+            raise ValueError(f"Conflicting hand grades for {key}")
+        grades[key] = val
+    return grades
 
 
 def final_grade(row: dict, hand_grades: dict[tuple[str, str], bool]) -> bool:

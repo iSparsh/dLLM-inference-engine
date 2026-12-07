@@ -99,11 +99,15 @@ def main() -> None:
     p.add_argument("--ours", default="", help="ops to run on the CUDA backend: comma list or 'all'")
     p.add_argument("--out-dir", default="engine", help="experiment folder under results/")
     a = p.parse_args()
+    if a.prompts < 1:
+        p.error("--prompts must be at least 1")
     if (a.no_p1 or a.p2) and a.model != "dllm":
         p.error("--no-p1 and --p2 apply to --model dllm only")
     if (a.no_p1 or a.p2) and a.engine != "ours":
         p.error("--no-p1 and --p2 apply to --engine ours only")
-    names = list(ops.available()) if a.ours == "all" else filter(None, a.ours.split(","))
+    names = list(ops.available()) if a.ours == "all" else [n for n in a.ours.split(",") if n]
+    if a.engine == "reference" and names:
+        p.error("--ours applies to --engine ours only")
     for name in names:
         ops.set_backend(name, "ours")
 
