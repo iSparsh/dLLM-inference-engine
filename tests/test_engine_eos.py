@@ -28,3 +28,22 @@ def test_prompt_stop_is_ignored() -> None:
 
 def test_either_stop_id_counts() -> None:
     assert ready([1, 2, 151643, MASK], 2)
+
+
+def test_int32_gen_start_and_stop_at_gen_start() -> None:
+    assert bool(
+        eos_ready(
+            torch.tensor([1, 2, EOS, MASK]),
+            torch.tensor([2], dtype=torch.int32),
+            MASK,
+            STOPS,
+        )
+    )
+    assert not bool(
+        eos_ready(
+            torch.tensor([1, EOS, 3, MASK]),
+            torch.tensor([2], dtype=torch.int32),
+            MASK,
+            STOPS,
+        )
+    )
