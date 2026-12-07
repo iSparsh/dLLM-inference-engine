@@ -22,6 +22,8 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from dllm.results import ac_online, power_profile
+
 # Canonical order of the eight G2 ablation bars: (key, label, bench_generate args).
 WATERFALL_BARS: list[tuple[str, str, list[str]]] = [
     ("reference", "Reference (HF)", ["--engine", "reference", "--model", "dllm"]),
@@ -275,40 +277,21 @@ def print_waterfall_table(summaries: list[BarSummary]) -> None:
         )
 
 
-def mains_online() -> bool:
-    """True when any Mains power supply reports online == 1."""
-    for supply in Path("/sys/class/power_supply").glob("*"):
-        try:
-            if (supply / "type").read_text().strip() != "Mains":
-                continue
-            if (supply / "online").read_text().strip() == "1":
-                return True
-        except OSError:
-            continue
-    return False
-
-
 def check_power_hygiene() -> None:
     """Fail early unless the performance profile is active on AC power."""
-    try:
-        profile = subprocess.run(
-            ["powerprofilesctl", "get"],
-            capture_output=True,
-            text=True,
-            check=True,
-        ).stdout.strip()
-    except (FileNotFoundError, subprocess.CalledProcessError) as exc:
+    profile = power_profile()
+    if profile is None:
         raise SystemExit(
             "Cannot read the power profile with `powerprofilesctl get`. Run this on "
             "the measurement laptop with the performance profile, or pass "
             "--allow-any-power."
-        ) from exc
+        )
     if profile != "performance":
         raise SystemExit(
             f"Power profile is {profile!r}, not 'performance'. Run "
             "`powerprofilesctl set performance`, or pass --allow-any-power."
         )
-    if not mains_online():
+    if ac_online() is not True:
         raise SystemExit(
             "No online Mains power supply was found. Plug the laptop in, or pass "
             "--allow-any-power."

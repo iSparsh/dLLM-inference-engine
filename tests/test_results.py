@@ -1,7 +1,9 @@
 """CPU tests for the power telemetry recorded with every run."""
 
 import json
+import os
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -78,6 +80,22 @@ def test_ac_online_mains_without_online_file_is_none(tmp_path: Path) -> None:
 
 def test_ac_online_missing_root_is_none(tmp_path: Path) -> None:
     assert ac_online(tmp_path / "absent") is None
+
+
+def test_power_profile_strips_venv_from_path(monkeypatch) -> None:
+    venv_bin = str(Path(sys.executable).parent)
+    seen = {}
+
+    def run(cmd, **kwargs):
+        seen["env"] = kwargs.get("env")
+        return subprocess.CompletedProcess(cmd, 0, "performance\n", "")
+
+    monkeypatch.setenv("PATH", f"{venv_bin}{os.pathsep}/usr/bin")
+    monkeypatch.setenv("VIRTUAL_ENV", "/tmp/venv")
+    monkeypatch.setattr(results.subprocess, "run", run)
+    assert power_profile() == "performance"
+    assert venv_bin not in seen["env"]["PATH"].split(os.pathsep)
+    assert "VIRTUAL_ENV" not in seen["env"]
 
 
 def test_result_writer_records_power_telemetry(tmp_path: Path, monkeypatch) -> None:

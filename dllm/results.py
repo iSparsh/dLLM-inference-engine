@@ -4,6 +4,7 @@ import json
 import os
 import platform
 import subprocess
+import sys
 import uuid
 from pathlib import Path
 
@@ -18,11 +19,25 @@ def git_sha() -> str:
     return p.stdout.strip() if p.returncode == 0 else "unknown"
 
 
+def _system_env() -> dict[str, str]:
+    """Environment without the virtualenv bin dir so system Python CLIs find system libs."""
+    env = dict(os.environ)
+    venv_dirs = {str(Path(sys.executable).parent), str(Path(sys.executable).resolve().parent)}
+    paths = [p for p in env.get("PATH", "").split(os.pathsep) if p and p not in venv_dirs]
+    env["PATH"] = os.pathsep.join(paths)
+    env.pop("VIRTUAL_ENV", None)
+    return env
+
+
 def power_profile() -> str | None:
     """The desktop power profile (for example "performance"), or None if unavailable."""
     try:
         p = subprocess.run(
-            ["powerprofilesctl", "get"], capture_output=True, text=True, timeout=2
+            ["powerprofilesctl", "get"],
+            capture_output=True,
+            text=True,
+            timeout=2,
+            env=_system_env(),
         )
     except (OSError, subprocess.SubprocessError):
         return None
