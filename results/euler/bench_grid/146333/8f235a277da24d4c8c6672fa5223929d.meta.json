@@ -1,0 +1,43 @@
+{
+  "tag": "prose__dllm_ref_tau1.0",
+  "repeat": 1,
+  "suite": "prose",
+  "prompts_file": "eval/prose_prompts.jsonl",
+  "engine": "hf",
+  "model": "dllm",
+  "tau": 1.0,
+  "block_size": 32,
+  "sub_block": 8,
+  "max_new_tokens": 512,
+  "capacity": null,
+  "bucket": null,
+  "graphs": false,
+  "packed_qkv": false,
+  "early_stop": null,
+  "p2": false,
+  "captures": null,
+  "prefill_attention": null,
+  "gpu": "NVIDIA RTX 4000 Ada Generation",
+  "driver": "580.159.04",
+  "clocks": {
+    "sm_mhz": 2355,
+    "mem_mhz": 8551,
+    "power_limit_w": 130.0
+  },
+  "power_profile": null,
+  "ac_online": null,
+  "git_sha": "2005de141c9491fdab96bf8efffa7da734b8bc38",
+  "git_dirty": true,
+  "host": "euler03.engr.wisc.edu",
+  "torch": "2.14.1+cu130",
+  "ops": {
+    "add_rmsnorm": "torch",
+    "rope_kv_write": "torch",
+    "block_attention": "torch",
+    "silu_mul": "torch",
+    "select_commit": "torch",
+    "example_axpy": "torch"
+  },
+  "run_id": "8f235a277da24d4c8c6672fa5223929d",
+  "slurm_job_id": "146333"
+}
