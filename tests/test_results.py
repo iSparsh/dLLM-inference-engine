@@ -98,7 +98,34 @@ def test_power_profile_strips_venv_from_path(monkeypatch) -> None:
     assert "VIRTUAL_ENV" not in seen["env"]
 
 
-def test_result_writer_records_power_telemetry(tmp_path: Path, monkeypatch) -> None:
+def test_power_profile_keeps_usr_bin_when_sys_executable_symlinked(
+    tmp_path: Path, monkeypatch
+) -> None:
+    usr_bin = tmp_path / "usr_bin"
+    venv_bin = tmp_path / "venv" / "bin"
+    usr_bin.mkdir(parents=True)
+    venv_bin.mkdir(parents=True)
+    target = usr_bin / "python3.12"
+    target.write_text("")
+    link = venv_bin / "python"
+    link.symlink_to(target)
+    seen = {}
+
+    def run(cmd, **kwargs):
+        seen["env"] = kwargs.get("env")
+        return subprocess.CompletedProcess(cmd, 0, "performance\n", "")
+
+    monkeypatch.setattr(sys, "executable", str(link))
+    monkeypatch.setenv("PATH", f"{venv_bin}{os.pathsep}{usr_bin}")
+    monkeypatch.setenv("VIRTUAL_ENV", str(tmp_path / "venv"))
+    monkeypatch.setattr(results.subprocess, "run", run)
+    assert power_profile() == "performance"
+    paths = seen["env"]["PATH"].split(os.pathsep)
+    assert str(venv_bin) not in paths
+    assert str(usr_bin) in paths
+
+
+def test_result_writer_records_power_telemetry_and_dirty_flag(tmp_path: Path, monkeypatch) -> None:
     monkeypatch.setattr(results, "power_profile", lambda: "performance")
     monkeypatch.setattr(results, "ac_online", lambda: True)
     writer = ResultWriter("power", {"engine": "ours"}, root=tmp_path)
@@ -106,3 +133,16 @@ def test_result_writer_records_power_telemetry(tmp_path: Path, monkeypatch) -> N
     assert meta["power_profile"] == "performance"
     assert meta["ac_online"] is True
     assert meta["engine"] == "ours"
+    assert isinstance(meta["git_dirty"], bool)
+
+
+def test_check_power_enforces_ac_and_performance(monkeypatch) -> None:
+    monkeypatch.setattr(results, "ac_online", lambda: False)
+    with pytest.raises(RuntimeError, match="AC mains"):
+        results.check_power(skip=False, require_ac=False)
+    monkeypatch.setattr(results, "ac_online", lambda: None)
+    monkeypatch.setattr(results, "power_profile", lambda: "performance")
+    results.check_power(skip=False, require_ac=False)
+    with pytest.raises(RuntimeError, match="AC mains"):
+        results.check_power(skip=False, require_ac=True)
+    results.check_power(skip=True, require_ac=True)

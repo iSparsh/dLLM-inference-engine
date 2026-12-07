@@ -22,7 +22,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from dllm.results import ac_online, power_profile
+from dllm.results import ac_online, check_power, power_profile
 
 # Canonical order of the eight G2 ablation bars: (key, label, bench_generate args).
 WATERFALL_BARS: list[tuple[str, str, list[str]]] = [
@@ -126,6 +126,11 @@ class RunSummary:
     total_ms: float
     total_passes: int
     total_tokens: int
+    prompt_count: int
+    prompt_ids: tuple[str, ...]
+    tau: float | None
+    max_new_tokens: int | None
+    capacity: int | None
     captures: object
     bucket: int | None
     packed_qkv: bool
@@ -183,15 +188,21 @@ def load_waterfall_runs(folder: Path) -> list[RunSummary]:
         if total_ms <= 0 or total_passes <= 0:
             continue
         clocks = meta.get("clocks") or {}
+        prompt_ids = tuple(str(row["prompt_id"]) for row in rows if "prompt_id" in row)
         runs.append(
             RunSummary(
                 tag=tag,
-                repeat=int(meta.get("repeat", 0)),
+                repeat=int(meta.get("repeat") or 0),
                 ms_per_pass=total_ms / total_passes,
                 tok_per_s=1000.0 * total_tokens / total_ms,
                 total_ms=total_ms,
                 total_passes=total_passes,
                 total_tokens=total_tokens,
+                prompt_count=len(rows),
+                prompt_ids=prompt_ids,
+                tau=meta.get("tau"),
+                max_new_tokens=meta.get("max_new_tokens"),
+                capacity=meta.get("capacity"),
                 captures=meta.get("captures", meta.get("graphs")),
                 bucket=meta.get("bucket"),
                 packed_qkv=bool(meta.get("packed_qkv", False)),
@@ -207,6 +218,31 @@ def load_waterfall_runs(folder: Path) -> list[RunSummary]:
     )
 
 
+def _validate_group(tag: str, group: list[RunSummary]) -> list[RunSummary]:
+    """Deduplicate positive repeat numbers cleanly and enforce identical settings within a bar."""
+    deduped: list[RunSummary] = []
+    by_repeat: dict[int, RunSummary] = {}
+    for run in sorted(group, key=lambda r: (r.jsonl_path.stat().st_mtime, str(r.jsonl_path))):
+        if run.repeat > 0:
+            by_repeat[run.repeat] = run
+        else:
+            deduped.append(run)
+    if by_repeat:
+        deduped = [*[by_repeat[k] for k in sorted(by_repeat)], *deduped]
+    ref = deduped[0]
+    for run in deduped[1:]:
+        if run.prompt_count != ref.prompt_count or (
+            run.prompt_ids and ref.prompt_ids and run.prompt_ids != ref.prompt_ids
+        ):
+            raise ValueError(f"{tag}: repeat prompt slice mismatch")
+        for field in ("tau", "max_new_tokens", "capacity", "gpu"):
+            if getattr(run, field) != getattr(ref, field):
+                raise ValueError(
+                    f"{tag}: repeat {field} mismatch ({getattr(ref, field)!r} vs {getattr(run, field)!r})"
+                )
+    return deduped
+
+
 def summarize_waterfall(folder: Path) -> list[BarSummary]:
     """Median and spread across repeats for every bar, canonical bars first."""
     runs = load_waterfall_runs(folder)
@@ -218,7 +254,7 @@ def summarize_waterfall(folder: Path) -> list[BarSummary]:
     tags = sorted(grouped, key=lambda tag: (ORDER.get(tag, len(ORDER)), tag))
     summaries = []
     for tag in tags:
-        group = grouped[tag]
+        group = _validate_group(tag, grouped[tag])
         ms = [run.ms_per_pass for run in group]
         tok = [run.tok_per_s for run in group]
         passes = [run.total_passes for run in group]
@@ -279,23 +315,7 @@ def print_waterfall_table(summaries: list[BarSummary]) -> None:
 
 def check_power_hygiene() -> None:
     """Fail early unless the performance profile is active on AC power."""
-    profile = power_profile()
-    if profile is None:
-        raise SystemExit(
-            "Cannot read the power profile with `powerprofilesctl get`. Run this on "
-            "the measurement laptop with the performance profile, or pass "
-            "--allow-any-power."
-        )
-    if profile != "performance":
-        raise SystemExit(
-            f"Power profile is {profile!r}, not 'performance'. Run "
-            "`powerprofilesctl set performance`, or pass --allow-any-power."
-        )
-    if ac_online() is not True:
-        raise SystemExit(
-            "No online Mains power supply was found. Plug the laptop in, or pass "
-            "--allow-any-power."
-        )
+    check_power(skip=False, require_ac=True)
 
 
 def run_bars(args: argparse.Namespace, bars: list[tuple[str, str, list[str]]]) -> None:

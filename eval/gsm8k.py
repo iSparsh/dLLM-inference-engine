@@ -26,7 +26,7 @@ from dllm.prompts import gsm8k_prompt_ids
 from dllm.reference_decode import ar_decode, decode
 from dllm.results import ResultWriter
 
-PROBLEMS = Path("eval/gsm8k_100.jsonl")
+PROBLEMS = Path(__file__).resolve().parents[1] / "eval/gsm8k_100.jsonl"
 ANSWER_MARKER = "####"
 NUMBER = re.compile(r"(?<!\d)-?\$?\d[\d,]*(?:\.\d+)?")
 
@@ -231,6 +231,8 @@ def main() -> None:
     )
     if args.engine == "reference" and our_kernels:
         parser.error("--ours applies to --engine ours only")
+    if args.engine == "reference" and (args.bucket is not None or args.packed_qkv):
+        parser.error("--bucket and --packed-qkv apply to --engine ours only")
     if args.engine == "ours" and rule is not None:
         parser.error("--stable-guess and --look-ahead run on the reference engine only")
     for name in our_kernels:
@@ -305,6 +307,7 @@ def main() -> None:
             {
                 "prompt_id": problem["id"],
                 "prompt_tokens": len(prompt_ids),
+                "prefill_passes": prefill_passes(args.model, len(prompt_ids)),
                 "gen_tokens": len(generated_ids),
                 "passes": passes,
                 "ms_total": ms_total,

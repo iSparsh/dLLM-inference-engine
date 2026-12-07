@@ -63,9 +63,11 @@ def test_run_grid_cmd_and_summarize(tmp_path: Path) -> None:
 
     out_dir = tmp_path / "grid"
     out_dir.mkdir()
-    for rep, ms1, ms2 in [(1, 1000.0, 2000.0), (2, 950.0, 2000.0)]:
-        # Older repeat=1 overwritten by newer repeat=1 if mtime differs.
-        uid = f"run_{rep}"
+    for uid, rep, ms1, ms2, mtime in [
+        ("run_1_old", 1, 9000.0, 9000.0, 900),
+        ("run_1", 1, 1000.0, 2000.0, 1001),
+        ("run_2", 2, 950.0, 2000.0, 1002),
+    ]:
         (out_dir / f"{uid}.meta.json").write_text(
             json.dumps(
                 {
@@ -82,11 +84,11 @@ def test_run_grid_cmd_and_summarize(tmp_path: Path) -> None:
             )
         )
         rows = [
-            {"gen_tokens": 100, "passes": 50, "ms_total": ms1, "p2_attempts": 5, "p2_hits": 4},
-            {"gen_tokens": 150, "passes": 70, "ms_total": ms2, "p2_attempts": 5, "p2_hits": 5},
+            {"prompt_id": "p0", "gen_tokens": 100, "passes": 50, "ms_total": ms1, "p2_attempts": 5, "p2_hits": 4},
+            {"prompt_id": "p1", "gen_tokens": 150, "passes": 70, "ms_total": ms2, "p2_attempts": 5, "p2_hits": 5},
         ]
         (out_dir / f"{uid}.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
-        os.utime(out_dir / f"{uid}.meta.json", (1000 + rep, 1000 + rep))
+        os.utime(out_dir / f"{uid}.meta.json", (mtime, mtime))
 
     (out_dir / "ar_1.meta.json").write_text(
         json.dumps(
@@ -110,6 +112,8 @@ def test_run_grid_cmd_and_summarize(tmp_path: Path) -> None:
     sums = summarize_grid(out_dir)
     assert len(sums) == 2
     assert sums[0].tag == "gsm8k__dllm_ours_tau0.9"
+    assert sums[0].repeats == 2
+    assert sums[0].median_ms_total == 2975.0
     assert sums[0].p2_hits == 9 and sums[0].p2_attempts == 10
     assert abs(sums[0].p2_hit_rate - 0.9) < 1e-6
     md = format_markdown(sums)
@@ -262,3 +266,60 @@ def test_g4_charts_render_cpu(tmp_path: Path) -> None:
 
     sa_out = build_speed_accuracy_plot([res_root / "g4_gsm8k_4060"], res_root / "llamacpp_4060", tmp_path / "sa.png")
     assert sa_out.stat().st_size > 1000
+
+
+def test_grid_and_waterfall_validation_and_p1p2p3_fixes(tmp_path: Path) -> None:
+    import pytest
+    from bench.plot_p1_p2_p3 import load_hit_rates, load_p1_p2_summaries
+    from bench.plot_speed_accuracy import _collect_points
+
+    bad_grid = tmp_path / "bad_grid"
+    bad_grid.mkdir()
+    for rep, nrows in [(1, 2), (2, 1)]:
+        uid = f"g{rep}"
+        (bad_grid / f"{uid}.meta.json").write_text(
+            json.dumps({"tag": "gsm8k__ar_ours", "suite": "gsm8k", "repeat": rep, "model": "ar", "engine": "ours", "run_id": uid})
+        )
+        rows = [{"prompt_id": f"p{i}", "gen_tokens": 10, "passes": 10, "ms_total": 100.0} for i in range(nrows)]
+        (bad_grid / f"{uid}.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
+    with pytest.raises(ValueError, match="prompt slice mismatch"):
+        summarize_grid(bad_grid)
+
+    p1p2_dir = tmp_path / "p1p2"
+    p1p2_dir.mkdir()
+    for idx, ms in enumerate([1000.0, 3000.0]):
+        (p1p2_dir / f"r{idx}.meta.json").write_text(json.dumps({"tag": "g3_tau09_p1", "gpu": "RTX 4060"}))
+        (p1p2_dir / f"r{idx}.jsonl").write_text(
+            json.dumps({"gen_tokens": 100, "passes": 50, "ms_total": ms}) + "\n"
+        )
+    s = load_p1_p2_summaries(p1p2_dir)[0]
+    assert s.median_ms_total == pytest.approx(2000.0)
+
+    empty_hr = tmp_path / "empty_hr"
+    empty_hr.mkdir()
+    with pytest.raises(ValueError, match="No hit-rate JSONL"):
+        load_hit_rates(empty_hr)
+
+    sa_dir = tmp_path / "sa_filter"
+    sa_dir.mkdir()
+    ops = {k: "ours" for k in ("add_rmsnorm", "rope_kv_write", "block_attention", "silu_mul", "select_commit")}
+    for uid, model, packed, p2, early in [
+        ("a", "ar", False, False, None),
+        ("d", "dllm", True, True, False),
+    ]:
+        (sa_dir / f"{uid}.meta.json").write_text(
+            json.dumps({"run_id": uid, "model": model, "engine": "ours", "tau": None if model == "ar" else 0.9, "gpu": "RTX 4060", "max_new_tokens": 512, "ops": ops, "packed_qkv": packed, "p2": p2, "early_stop": early})
+        )
+        (sa_dir / f"{uid}.jsonl").write_text(
+            json.dumps({"prompt_id": "gsm8k-0001", "correct": True, "gen_tokens": 50, "passes": 50, "ms_total": 1000.0, "text": "#### 1"}) + "\n"
+        )
+    assert _collect_points([sa_dir]) == []
+
+    real_cli_log = (
+        'srv  eval_progress: prompt done\n'
+        'data: {"content":"Final answer: 18"}\n'
+        'data: {"choices":[],"__verbose":{"stop_type":"eos","timings":{"prompt_n":132,"prompt_ms":21.5,"prompt_per_second":6139.5,"predicted_n":214,"predicted_ms":2890.1,"predicted_per_second":73.7}}}\n'
+        'data: [DONE]\n'
+    )
+    parsed = parse_llama_cli_verbose(real_cli_log)
+    assert parsed["prompt_tokens"] == 132 and parsed["gen_tokens"] == 214 and parsed["stop_type"] == "eos"

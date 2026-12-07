@@ -611,7 +611,7 @@ def run(args: argparse.Namespace, ours: list[str], problem: dict) -> int:
     if failures:
         print("FAILED:", ", ".join(failures))
         return 1
-    print("hard checks passed")
+    print("tolerance checks passed (see metrics above for ULP/bit-exact notes)")
     return 0
 
 

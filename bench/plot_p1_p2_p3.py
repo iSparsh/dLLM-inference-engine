@@ -9,6 +9,7 @@ import collections
 from dataclasses import dataclass
 import json
 from pathlib import Path
+import statistics
 
 import matplotlib
 
@@ -92,26 +93,26 @@ def load_p1_p2_summaries(results_dir: Path) -> list[P1P2Summary]:
         runs = sorted(by_tag.get(tag, []), key=lambda r: r["tok_per_s"])
         if not runs:
             continue
-        med = runs[len(runs) // 2]
+        captures = runs[-1]["captures"]
         out.append(
             P1P2Summary(
                 tag=tag,
                 label=label,
                 color=color,
                 n=len(runs),
-                median_ms_total=med["ms_total"],
+                median_ms_total=statistics.median(r["ms_total"] for r in runs),
                 min_ms_total=min(r["ms_total"] for r in runs),
                 max_ms_total=max(r["ms_total"] for r in runs),
-                median_tok_per_s=med["tok_per_s"],
+                median_tok_per_s=statistics.median(r["tok_per_s"] for r in runs),
                 min_tok_per_s=min(r["tok_per_s"] for r in runs),
                 max_tok_per_s=max(r["tok_per_s"] for r in runs),
-                median_ms_per_pass=med["ms_per_pass"],
-                passes=med["passes"],
-                tokens=med["tokens"],
-                captures=med["captures"],
-                p2_attempts=med["p2_attempts"],
-                p2_hits=med["p2_hits"],
-                gpu=med["gpu"],
+                median_ms_per_pass=statistics.median(r["ms_per_pass"] for r in runs),
+                passes=int(round(statistics.median(r["passes"] for r in runs))),
+                tokens=int(round(statistics.median(r["tokens"] for r in runs))),
+                captures=captures,
+                p2_attempts=int(round(statistics.median(r["p2_attempts"] for r in runs))),
+                p2_hits=int(round(statistics.median(r["p2_hits"] for r in runs))),
+                gpu=runs[0]["gpu"],
             )
         )
     if not out:
@@ -154,11 +155,11 @@ def load_profile_pairs(profile_dir: Path) -> list[ProfilePoint]:
 
 def load_hit_rates(hit_rates_dir: Path) -> dict[float, tuple[float, float]]:
     """Return {tau: (best_p3_hit_rate, p3_applicable_fraction)}."""
-    files = sorted(Path(hit_rates_dir).glob("*.jsonl"))
+    files = sorted(Path(hit_rates_dir).glob("*.jsonl"), key=lambda p: p.name)
     if not files:
-        return {0.9: (0.4725330620549339, 0.6700749829584185), 0.7: (0.3551912568306011, 0.5613496932515337)}
+        raise ValueError(f"No hit-rate JSONL files found in {hit_rates_dir}")
     rates: dict[float, tuple[float, float]] = {}
-    for line in files[0].read_text().splitlines():
+    for line in files[-1].read_text().splitlines():
         if not line.strip():
             continue
         row = json.loads(line)
@@ -225,43 +226,53 @@ def plot_p1_p2_p3(
     ax_left.spines[["top", "right"]].set_visible(False)
     ax_left.margins(y=0.22)
 
-    # Right: P3 projected net speedup (1 + h*f) / (1 + c(L)) using measured M=64 c(L).
+    # Right: P3 projected net speedup (1 + h*f) / (1 + f*c(L)) using measured M=64 c(L).
     Ls = [p.L for p in points]
-    h09, f09 = rates[0.9]
-    h07, f07 = rates[0.7]
-    s09 = [(1.0 + h09 * f09) / (1.0 + p.c_overhead) for p in points]
-    s07 = [(1.0 + h07 * f07) / (1.0 + p.c_overhead) for p in points]
-
-    ax_right.plot(
-        Ls,
-        s09,
-        marker="o",
-        linewidth=2.0,
-        color=T09_COLOR,
-        label=f"τ = 0.9 upper bound (h={h09:.1%}, f={f09:.1%})",
-        zorder=4,
-    )
-    ax_right.plot(
-        Ls,
-        s07,
-        marker="s",
-        linewidth=2.0,
-        color=T07_COLOR,
-        label=f"τ = 0.7 upper bound (h={h07:.1%}, f={f07:.1%})",
-        zorder=4,
-    )
+    tau_styles = {
+        0.9: (T09_COLOR, "o", (0, 7), "bottom"),
+        0.7: (T07_COLOR, "s", (0, -8), "top"),
+    }
+    pill = {"boxstyle": "round,pad=0.12", "facecolor": "white", "edgecolor": "none", "alpha": 0.85}
+    for idx, tau in enumerate(sorted(rates, reverse=True)):
+        h, f = rates[tau]
+        color, marker, offset, va = tau_styles.get(tau, (PASS_COLOR, "^", (0, 7), "bottom"))
+        series = [(1.0 + h * f) / (1.0 + f * p.c_overhead) for p in points]
+        ax_right.plot(
+            Ls,
+            series,
+            marker=marker,
+            linewidth=2.0,
+            color=color,
+            label=f"τ = {tau:g} upper bound (h={h:.1%}, f={f:.1%})",
+            zorder=4,
+        )
+        for p, val in zip(points, series):
+            txt = f"{val:.2f}×\n(+{p.c_overhead:.1%})" if idx == 0 else f"{val:.2f}×"
+            ax_right.annotate(
+                txt,
+                (p.L, val),
+                xytext=offset,
+                textcoords="offset points",
+                ha="center",
+                va=va,
+                fontsize=7.6,
+                color=color,
+                bbox=pill,
+            )
     ax_right.axhline(
         1.0, linestyle="--", linewidth=1.2, color=BREAK_COLOR, label="1.00× break-even", zorder=2
     )
-    ax_right.axhline(
-        (1.0 + h09 * f09) / 1.022,
-        linestyle=":",
-        linewidth=1.1,
-        color=T09_COLOR,
-        alpha=0.65,
-        label=f"Pilot GEMM-only bound (c=2.2%: {(1 + h09*f09)/1.022:.2f}×)",
-        zorder=2,
-    )
+    if 0.9 in rates:
+        h09, f09 = rates[0.9]
+        ax_right.axhline(
+            (1.0 + h09 * f09) / (1.0 + f09 * 0.022),
+            linestyle=":",
+            linewidth=1.1,
+            color=T09_COLOR,
+            alpha=0.65,
+            label=f"Pilot GEMM-only bound (c=2.2%: {(1 + h09*f09)/(1 + f09*0.022):.2f}×)",
+            zorder=2,
+        )
     ax_right.axvline(
         512, linestyle="-.", linewidth=1.0, color=MUTED_COLOR, alpha=0.7, zorder=1
     )
@@ -275,35 +286,11 @@ def plot_p1_p2_p3(
         fontsize=7.8,
         color=MUTED_COLOR,
     )
-    pill = {"boxstyle": "round,pad=0.12", "facecolor": "white", "edgecolor": "none", "alpha": 0.85}
-    for p, y09, y07 in zip(points, s09, s07):
-        ax_right.annotate(
-            f"{y09:.2f}×\n(+{p.c_overhead:.1%})",
-            (p.L, y09),
-            xytext=(0, 7),
-            textcoords="offset points",
-            ha="center",
-            va="bottom",
-            fontsize=7.6,
-            color=T09_COLOR,
-            bbox=pill,
-        )
-        ax_right.annotate(
-            f"{y07:.2f}×",
-            (p.L, y07),
-            xytext=(0, -8),
-            textcoords="offset points",
-            ha="center",
-            va="top",
-            fontsize=7.6,
-            color=T07_COLOR,
-            bbox=pill,
-        )
     ax_right.set_xscale("log", base=2)
     ax_right.set_xticks(Ls)
     ax_right.set_xticklabels([str(L) for L in Ls], fontsize=9)
     ax_right.set_xlabel("Context length L (tokens)")
-    ax_right.set_ylabel("P3 projected speedup (1 + h·f) / (1 + c(L))")
+    ax_right.set_ylabel("P3 projected speedup (1 + h·f) / (1 + f·c(L))")
     ax_right.set_title(
         "P3 go/no-go: M=64 cost c(L) erodes speedup\n(excludes 2-branch attention & verify overhead)",
         loc="left",

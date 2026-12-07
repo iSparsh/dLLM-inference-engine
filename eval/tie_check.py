@@ -2,7 +2,9 @@
 
 For each problem whose token ids differ from the reference run, recomputes the reference
 logits at the first different token and prints how far apart the two tokens' logits are,
-in bf16 steps of the top logit.
+in bf16 steps of the top logit. Note: uses an uncached full-prefix forward pass
+(`model(prefix[None])`) rather than KV-cached `ar_decode`, so BF16 accumulation can differ
+by 1-2 ULPs from cached decode on exact ties.
 
 Example: uv run python eval/tie_check.py results/gsm8k_engine/<run>.jsonl results/gsm8k/<run>.jsonl
 """
@@ -16,12 +18,12 @@ import torch
 from dllm.models import load
 from dllm.prompts import gsm8k_prompt_ids
 
-PROBLEMS = Path("eval/gsm8k_100.jsonl")
+PROBLEMS = Path(__file__).resolve().parents[1] / "eval/gsm8k_100.jsonl"
 BF16_MANTISSA_BITS = 7
 
 
 def load_rows(rows_path: Path) -> dict[str, dict]:
-    rows = [json.loads(line) for line in rows_path.read_text().splitlines()]
+    rows = [json.loads(line) for line in rows_path.read_text().splitlines() if line.strip()]
     return {row["prompt_id"]: row for row in rows}
 
 
@@ -40,10 +42,13 @@ def main() -> None:
 
     engine_rows, reference_rows = load_rows(args.engine_run), load_rows(args.reference_run)
     meta = json.loads(args.engine_run.with_suffix(".meta.json").read_text())
-    problems = [json.loads(line) for line in PROBLEMS.read_text().splitlines()]
+    if meta.get("model") != "ar":
+        raise ValueError(f"tie_check only supports model='ar' runs, got {meta.get('model')!r}.")
+    problems = [json.loads(line) for line in PROBLEMS.read_text().splitlines() if line.strip()]
     questions = {problem["id"]: problem["question"] for problem in problems}
     model, tokenizer = load(meta["model"])
 
+    print("# Logit gap estimated from uncached full-prefix forward passes")
     print("| Problem | First different token | Gap in bf16 steps | Top token is one of the two |")
     print("|---|---|---|---|")
     for prompt_id, engine_row in engine_rows.items():

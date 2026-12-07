@@ -35,8 +35,9 @@ def summarize_tag(folder: Path, tag: str) -> dict | None:
     """Compute repeat-level median/min/max stats for one exact tag in a results dir."""
     if not folder.exists():
         return None
-    per_repeat: dict[int | None, tuple[dict, list[dict]]] = {}
-    for meta_path in sorted(folder.glob("*.meta.json"), key=lambda p: p.stat().st_mtime):
+    per_repeat: dict[int | str, tuple[dict, list[dict]]] = {}
+    metas = sorted(folder.glob("*.meta.json"), key=lambda p: (p.stat().st_mtime, p.name))
+    for idx, meta_path in enumerate(metas):
         jsonl_path = meta_path.with_name(meta_path.name.removesuffix(".meta.json") + ".jsonl")
         if not jsonl_path.exists():
             continue
@@ -46,16 +47,31 @@ def summarize_tag(folder: Path, tag: str) -> dict | None:
         rows = [json.loads(line) for line in jsonl_path.read_text().splitlines() if line.strip()]
         if not rows:
             continue
-        per_repeat[meta.get("repeat")] = (meta, rows)
+        rep = meta.get("repeat")
+        rep_key: int | str = int(rep) if rep is not None else f"__none_{idx}"
+        per_repeat[rep_key] = (meta, rows)
 
     if not per_repeat:
         return None
+
+    items = list(per_repeat.values())
+    ref_meta, ref_rows = items[0]
+    ref_ids = tuple(str(r["prompt_id"]) for r in ref_rows if "prompt_id" in r)
+    for meta, rows in items[1:]:
+        ids = tuple(str(r["prompt_id"]) for r in rows if "prompt_id" in r)
+        if len(rows) != len(ref_rows) or (ids and ref_ids and ids != ref_ids):
+            raise ValueError(f"{tag}: repeat prompt slice mismatch")
+        for field in ("tau", "max_new_tokens", "capacity", "gpu"):
+            if meta.get(field) != ref_meta.get(field):
+                raise ValueError(
+                    f"{tag}: repeat {field} mismatch ({ref_meta.get(field)!r} vs {meta.get(field)!r})"
+                )
 
     ms_per_pass: list[float] = []
     tok_per_s: list[float] = []
     total_tokens_list: list[int] = []
     total_passes_list: list[int] = []
-    for _, rows in per_repeat.values():
+    for _, rows in items:
         toks = sum(int(r["gen_tokens"]) for r in rows)
         passes = sum(int(r["passes"]) for r in rows)
         ms = sum(float(r["ms_total"]) for r in rows)
@@ -66,7 +82,12 @@ def summarize_tag(folder: Path, tag: str) -> dict | None:
 
     return {
         "tag": tag,
-        "repeats": len(per_repeat),
+        "repeats": len(items),
+        "prompt_count": len(ref_rows),
+        "prompt_ids": ref_ids,
+        "tau": ref_meta.get("tau"),
+        "max_new_tokens": ref_meta.get("max_new_tokens"),
+        "gpu": ref_meta.get("gpu"),
         "tokens": int(round(statistics.median(total_tokens_list))),
         "passes": int(round(statistics.median(total_passes_list))),
         "ms_per_pass": statistics.median(ms_per_pass),
@@ -97,6 +118,18 @@ def build_final_waterfall(
 
     if not stages:
         raise RuntimeError(f"No waterfall stage runs found under {results_root}")
+
+    ref_stat = stages[0][1]
+    for label, st in stages[1:]:
+        if st["prompt_count"] != ref_stat["prompt_count"] or (
+            st["prompt_ids"] and ref_stat["prompt_ids"] and st["prompt_ids"] != ref_stat["prompt_ids"]
+        ):
+            raise ValueError(f"Waterfall stage {label!r} prompt slice mismatch vs baseline")
+        for field in ("tau", "max_new_tokens", "gpu"):
+            if st[field] != ref_stat[field]:
+                raise ValueError(
+                    f"Waterfall stage {label!r} {field} mismatch ({ref_stat[field]!r} vs {st[field]!r})"
+                )
 
     labels = [lbl for lbl, _ in stages][::-1]
     stats = [st for _, st in stages][::-1]

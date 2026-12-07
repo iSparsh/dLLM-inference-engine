@@ -165,7 +165,7 @@ def summarize(
         rules[name] = {
             "hit_rate": hit_rate,
             "expected_speedup": (1 + hit_rate * applicable_fraction)
-            / (1 + doubled_pass_extra_cost),
+            / (1 + applicable_fraction * doubled_pass_extra_cost),
         }
 
     return {

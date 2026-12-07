@@ -53,11 +53,16 @@ CUDA_HOME="${CUDA_HOME:-/opt/cuda}" .venv/bin/python -c "from dllm.ops import cu
 
 profile_one() {
   local name="$1"
-  shift
+  local kregex="$2"
+  local skip="$3"
+  local count="$4"
+  shift 4
   local rep="artifacts/ncu/${name}"
   local csv="results/ncu/${name}.csv"
-  echo "=== Profiling ${name} ==="
-  CUDA_HOME="${CUDA_HOME:-/opt/cuda}" ncu --set full --force-overwrite -o "$rep" \
+  echo "=== Profiling ${name} (kregex=${kregex}, skip=${skip}, count=${count}) ==="
+  CUDA_HOME="${CUDA_HOME:-/opt/cuda}" ncu --set full --force-overwrite \
+    -k "regex:${kregex}" --launch-skip "${skip}" --launch-count "${count}" \
+    --cache-control none -o "$rep" \
     .venv/bin/python bench/bench_op.py "$@" --iters 3
   ncu --import "${rep}.ncu-rep" --csv --page details > "$csv"
   echo "Exported CSV: $csv"
@@ -84,10 +89,10 @@ with open(path, newline="") as f:
 PY
 }
 
-profile_one k2_block_attention --op block_attention --backend ours --m 32 --L 1024
-profile_one k1_select_commit   --op select_commit   --backend ours --m 32
-profile_one k3_rope_kv_write   --op rope_kv_write   --backend ours --m 32
-profile_one k3_add_rmsnorm     --op add_rmsnorm     --backend ours --m 32
-profile_one k3_silu_mul        --op silu_mul        --backend ours --m 32
+profile_one k2_block_attention 'block_attention|k2_combine' 2 2 --op block_attention --backend ours --m 32 --L 1024
+profile_one k1_select_commit   '(partial|merge|candidate|commit)_kernel' 4 4 --op select_commit   --backend ours --m 32
+profile_one k3_rope_kv_write   'rope_kv_write_kernel' 1 1 --op rope_kv_write   --backend ours --m 32
+profile_one k3_add_rmsnorm     'rms_(kernel|vec)' 1 1 --op add_rmsnorm     --backend ours --m 32
+profile_one k3_silu_mul        'silu_(mul_kernel|vec)' 1 1 --op silu_mul        --backend ours --m 32
 
 echo "Done. Raw reports in artifacts/ncu/*.ncu-rep; CSV summaries in results/ncu/*.csv."

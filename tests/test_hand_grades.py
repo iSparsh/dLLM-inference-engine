@@ -1,9 +1,11 @@
 import json
 from pathlib import Path
 
-from dllm.hand_grades import final_grade, load_hand_grades, text_sha256
+import pytest
 
-RESULTS_FOLDERS = (Path("results/gsm8k"), Path("results/gsm8k_engine"))
+from dllm.hand_grades import HAND_GRADES, final_grade, load_hand_grades, text_sha256
+
+RESULTS_FOLDERS = tuple(sorted(p for p in Path("results").glob("*gsm8k*") if p.is_dir()))
 
 
 def saved_rows() -> list[dict]:
@@ -12,6 +14,7 @@ def saved_rows() -> list[dict]:
         for folder in RESULTS_FOLDERS
         for rows_path in folder.glob("*.jsonl")
         for line in rows_path.read_text().splitlines()
+        if line.strip()
     ]
 
 
@@ -23,6 +26,23 @@ def test_final_grade_uses_the_hand_grade_only_for_the_corrected_text() -> None:
 
     assert final_grade(corrected, hand_grades) is True
     assert final_grade(other_answer, hand_grades) is False
+
+
+def test_hand_grades_path_cwd_independent_and_rejects_conflicts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    assert HAND_GRADES.is_absolute()
+    monkeypatch.chdir(tmp_path)
+    assert load_hand_grades()
+
+    path = tmp_path / "grades.jsonl"
+    row1 = {"prompt_id": "p1", "text_sha256": "abc", "correct": True}
+    row2 = {"prompt_id": "p1", "text_sha256": "abc", "correct": False}
+    path.write_text("\n" + json.dumps(row1) + "\n\n")
+    assert load_hand_grades(path) == {("p1", "abc"): True}
+    path.write_text(json.dumps(row1) + "\n" + json.dumps(row2) + "\n")
+    with pytest.raises(ValueError, match="Conflicting hand grades"):
+        load_hand_grades(path)
 
 
 def test_every_hand_grade_overturns_a_saved_automatic_grade() -> None:

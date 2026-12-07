@@ -9,7 +9,7 @@
   },
   "power_profile": "performance",
   "ac_online": true,
-  "git_sha": "d8eb6a5af5b08b11f52a3b65227ef585cf459f9f",
+  "git_sha": "6a274cfa3490b6acbe9d64971a0e9225cf4eb44c",
   "gguf": "/home/sparsh/Documents/ece759-plan-tests/gguf/qwen2.5-1.5b-instruct-bf16.gguf",
   "build_commit": "792fcf4",
   "max_new_tokens": 512,
@@ -17,18 +17,18 @@
     "gsm8k": {
       "prompts": 10,
       "total_tokens": 2902,
-      "total_ms": 39942.61,
-      "decode_ms": 39278.54,
-      "e2e_tok_per_s": 72.65,
-      "decode_tok_per_s": 73.63
+      "total_ms": 39942.07,
+      "decode_ms": 39208.11,
+      "e2e_tok_per_s": 72.66,
+      "decode_tok_per_s": 73.76
     },
     "prose": {
       "prompts": 10,
       "total_tokens": 2707,
-      "total_ms": 37230.14,
-      "decode_ms": 36605.19,
-      "e2e_tok_per_s": 72.71,
-      "decode_tok_per_s": 73.68
+      "total_ms": 37286.75,
+      "decode_ms": 36622.97,
+      "e2e_tok_per_s": 72.6,
+      "decode_tok_per_s": 73.64
     }
   }
 }

@@ -224,3 +224,17 @@ def test_attention_points_and_plot(tmp_path: Path) -> None:
     plot_attention_sweep(folder, out)
     assert out.exists()
     assert out.stat().st_size > 0
+
+
+def test_summarize_waterfall_handles_null_repeat_and_validates_slices(tmp_path: Path) -> None:
+    folder = tmp_path / "wf-null"
+    write_run(folder, "null-1", two_prompt_rows(100.0, 20, 40), tag="reference", repeat=None)  # type: ignore[arg-type]
+    write_run(folder, "null-2", two_prompt_rows(120.0, 20, 40), tag="reference", repeat=None)  # type: ignore[arg-type]
+    bars = summarize_waterfall(folder)
+    assert bars[0].n == 2 and bars[0].median_ms_per_pass == pytest.approx(5.5)
+
+    mismatch = tmp_path / "wf-bad"
+    write_run(mismatch, "r1", two_prompt_rows(100.0, 20, 40), tag="stage1_graphs", repeat=1)
+    write_run(mismatch, "r2", two_prompt_rows(100.0, 20, 40)[:1], tag="stage1_graphs", repeat=2)
+    with pytest.raises(ValueError, match="prompt slice mismatch"):
+        summarize_waterfall(mismatch)

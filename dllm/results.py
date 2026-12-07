@@ -14,18 +14,37 @@ from . import ops
 from .timing import gpu_state
 
 
+_REPO_ROOT = Path(__file__).resolve().parents[1]
+
+
 def git_sha() -> str:
-    p = subprocess.run(["git", "rev-parse", "HEAD"], capture_output=True, text=True)
+    p = subprocess.run(
+        ["git", "-C", str(_REPO_ROOT), "rev-parse", "HEAD"],
+        capture_output=True,
+        text=True,
+    )
     return p.stdout.strip() if p.returncode == 0 else "unknown"
 
 
+def git_dirty() -> bool | None:
+    p = subprocess.run(
+        ["git", "-C", str(_REPO_ROOT), "status", "--porcelain"],
+        capture_output=True,
+        text=True,
+    )
+    return bool(p.stdout.strip()) if p.returncode == 0 else None
+
+
 def _system_env() -> dict[str, str]:
-    """Environment without the virtualenv bin dir so system Python CLIs find system libs."""
+    """Environment without the active virtualenv bin dir so system CLIs find system libs."""
     env = dict(os.environ)
-    venv_dirs = {str(Path(sys.executable).parent), str(Path(sys.executable).resolve().parent)}
-    paths = [p for p in env.get("PATH", "").split(os.pathsep) if p and p not in venv_dirs]
-    env["PATH"] = os.pathsep.join(paths)
-    env.pop("VIRTUAL_ENV", None)
+    venv = env.pop("VIRTUAL_ENV", None)
+    if venv:
+        venv_dirs = {str(Path(sys.executable).parent), str(Path(venv) / "bin")}
+        paths = [
+            p for p in env.get("PATH", "").split(os.pathsep) if p and p not in venv_dirs
+        ]
+        env["PATH"] = os.pathsep.join(paths)
     return env
 
 
@@ -68,6 +87,26 @@ def ac_online(
     return False if seen else None
 
 
+def check_power(skip: bool = False, require_ac: bool = False) -> None:
+    """Enforce AC power and performance profile before running timed benchmarks."""
+    if skip:
+        return
+    ac = ac_online()
+    if ac is False or (require_ac and ac is not True):
+        raise RuntimeError(
+            "No online AC mains power supply found. Plug in AC or skip power check."
+        )
+    prof = power_profile()
+    if prof is None and require_ac:
+        raise RuntimeError(
+            "Cannot read power profile with `powerprofilesctl get`. Set 'performance' or skip power check."
+        )
+    if prof is not None and prof != "performance":
+        raise RuntimeError(
+            f"Expected power profile 'performance', got {prof!r}. Run `powerprofilesctl set performance`."
+        )
+
+
 class ResultWriter:
     def __init__(
         self, experiment: str, metadata: dict, root: Path = Path("results")
@@ -82,6 +121,7 @@ class ResultWriter:
             "power_profile": power_profile(),
             "ac_online": ac_online(),
             "git_sha": git_sha(),
+            "git_dirty": git_dirty(),
             "host": platform.node(),
             "torch": str(torch.__version__),
             "ops": ops.available(),
