@@ -90,6 +90,7 @@ class SinglePass:
         *,
         stock_attention: bool = False,
         packed_qkv: bool = False,
+        skip_head: bool = False,
     ) -> Tensor:
         """Return [M,V] logits, or [1,V] with last_only. Ensure start+M <= length.
 
@@ -164,6 +165,8 @@ class SinglePass:
                 gate_up = torch.cat((layer.mlp.gate_proj(norm), layer.mlp.up_proj(norm)), -1)
             hidden = ops.silu_mul(gate_up=gate_up)
             x = layer.mlp.down_proj(hidden)
+        if skip_head:
+            return residual.new_empty((0,))
         norm = ops.add_rmsnorm(
             x, residual, base.norm.weight, self.model.config.rms_norm_eps
         )

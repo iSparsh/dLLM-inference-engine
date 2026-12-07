@@ -24,7 +24,7 @@ block-aligned (or a single row); otherwise it uses PyTorch SDPA over a bucketed 
 An explicit `bucket` always wins (0 or less means the whole capacity).
 """
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 
 import torch
@@ -195,7 +195,7 @@ class Engine:
         return self.captured[key]
 
     @torch.inference_mode()
-    def prepare(self, total: int, tau: float = 0.9) -> None:
+    def prepare(self, total: int, tau: float | Iterable[float] = 0.9) -> None:
         """Capture every graph a sequence of up to total tokens needs, outside any timing.
 
         Call before generating (warm-up passes write junk into cache slots that the next
@@ -204,6 +204,7 @@ class Engine:
         """
         if not self.graphs:
             return
+        taus = (float(tau),) if isinstance(tau, (int, float)) else tuple(float(t) for t in tau)
         rows = len(self.ids)
         lengths = sorted({self._length(q, rows) for q in range(total - rows + 1)})
         for length in lengths:
@@ -212,10 +213,11 @@ class Engine:
                 self._graph(("ar", length), lambda length=length: self._ar_step(length))
                 continue
             self.window.zero_()
-            self._graph(
-                ("denoise", length, tau),
-                lambda length=length: self._denoise(length, tau),
-            )
+            for t in taus:
+                self._graph(
+                    ("denoise", length, t),
+                    lambda length=length, tau=t: self._denoise(length, tau),
+                )
             self._graph(("commit", length), lambda length=length: self._commit(length))
         if self.mode == "dllm" and self.p2 and total >= 2 * BLOCK and self.capacity >= 2 * BLOCK:
             p2_lengths = sorted(
@@ -223,10 +225,11 @@ class Engine:
             )
             for length in p2_lengths:
                 self.net.start.fill_(length - 2 * BLOCK)
-                self._graph(
-                    ("p2", length, tau),
-                    lambda length=length: self._commit_denoise(length, tau),
-                )
+                for t in taus:
+                    self._graph(
+                        ("p2", length, t),
+                        lambda length=length, tau=t: self._commit_denoise(length, tau),
+                    )
 
     def _capture(self, body: Callable[[], Tensor]) -> tuple:
         """Warm up and capture body without changing the visible state.
@@ -254,7 +257,7 @@ class Engine:
         self.stats.captures += 1
         return graph, out
 
-    def _prefill(self, ids: Tensor, last_only: bool = False) -> Tensor:
+    def _prefill(self, ids: Tensor, last_only: bool = False, skip_head: bool = False) -> Tensor:
         """Eager prefill with HF's unpacked GEMM shapes (see SinglePass.forward).
 
         K2 runs the prefill when it is on and the rows are one or a multiple of BLOCK
@@ -271,12 +274,24 @@ class Engine:
         )
         if use_k2:
             return self.net.forward(
-                ids, len(ids), last_only, packed=False, packed_qkv=False, stock_attention=False
+                ids,
+                len(ids),
+                last_only,
+                packed=False,
+                packed_qkv=False,
+                stock_attention=False,
+                skip_head=skip_head,
             )
         b = 256 if self.bucket is None else (self.capacity if self.bucket <= 0 else self.bucket)
         length = min(self.capacity, -(-len(ids) // b) * b)
         return self.net.forward(
-            ids, length, last_only, packed=False, packed_qkv=False, stock_attention=True
+            ids,
+            length,
+            last_only,
+            packed=False,
+            packed_qkv=False,
+            stock_attention=True,
+            skip_head=skip_head,
         )
 
     @torch.inference_mode()
@@ -287,18 +302,27 @@ class Engine:
         if ids.ndim != 1 or not ids.numel():
             raise ValueError("Pass one nonempty prompt as a 1-D token tensor.")
         n = len(ids)
+        n_blocks = max_new_tokens // BLOCK
+        if n > self.capacity:
+            raise ValueError(
+                f"Prompt of {n} tokens exceeds capacity {self.capacity}; raise capacity."
+            )
+        if n_blocks > 0 and n % BLOCK != 0 and (n // BLOCK + 1) * BLOCK > self.capacity:
+            need = (n // BLOCK + 1) * BLOCK
+            raise ValueError(
+                f"Sequence needs {need} cache slots; raise capacity above {self.capacity}."
+            )
         seq = ids.new_full((n + (max_new_tokens // BLOCK + 2) * BLOCK,), MASK)
         seq[:n] = ids
         size, cached, stopped = n, 0, False
         self.stats = Stats(prompt_tokens=n, captures=self.stats.captures)
         if n > BLOCK:
             cached = n // BLOCK * BLOCK
-            logits = self._prefill(seq[:cached])
+            logits = self._prefill(seq[:cached], skip_head=(n % BLOCK != 0))
             if n % BLOCK == 0:
                 seq[size] = logits[-1].argmax()
                 stopped = int(seq[size]) == EOS
                 size += 1
-        n_blocks = max_new_tokens // BLOCK
         p2_primed = False
         p2_window0_done = False
         for block_idx in range(n_blocks):
@@ -348,11 +372,12 @@ class Engine:
                 seq[size] = self.seed[0]
                 size += 1
                 cached += BLOCK
+                if hit:
+                    self.stats.p2_hits += 1
                 if commit_stop:
                     stopped = True
                     break
                 if hit:
-                    self.stats.p2_hits += 1
                     if self.early_stop and next_stop:
                         next_end = size + (BLOCK - size % BLOCK)
                         seq[next_end - BLOCK : next_end] = self.ids64[BLOCK:]
@@ -380,7 +405,20 @@ class Engine:
         """Greedy decoding; same output as reference_decode.ar_decode."""
         if self.mode != "ar":
             raise ValueError("ar_generate() needs an Engine built with mode='ar'.")
+        if ids.ndim != 1 or not ids.numel():
+            raise ValueError("Pass one nonempty prompt as a 1-D token tensor.")
         n = len(ids)
+        self.stats = Stats(prompt_tokens=n, captures=self.stats.captures)
+        if max_new_tokens <= 0:
+            return ids.clone()
+        if n > self.capacity:
+            raise ValueError(
+                f"Prompt of {n} tokens exceeds capacity {self.capacity}; raise capacity."
+            )
+        if max_new_tokens > 1 and n >= self.capacity:
+            raise ValueError(
+                f"Sequence needs {n + 1} cache slots; raise capacity above {self.capacity}."
+            )
         seq = ids.new_empty(n + max_new_tokens)
         seq[:n] = ids
         self.stats = Stats(prompt_tokens=n, captures=self.stats.captures)

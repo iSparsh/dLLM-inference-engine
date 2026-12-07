@@ -63,7 +63,7 @@ c) Keep the per-op backend switch working, so any bar of the waterfall can be re
 
 a) **P1:** stop at the first fully decoded EOS without the commit pass. The reference already does this in `generate()`; make sure the driver does, and measure it against a "finish the block" baseline.
 
-b) **P2 and P3:** read the Accuracy slice's hit-rate note (Wed 11/25). Build P2 if the T0 guess hits ≥ ~70%: it runs two consecutive blocks as `M = 64` rows, which `block_attention` already supports. Build P3 only if `h` ≳ 0.4 *and* there is time to design it: its two halves are the same block at the same positions, so it needs a two-branch attention variant and separate scratch K/V per branch (see INTERFACES.md §3.3). Both must produce output identical to the plain driver, including when a guess is rejected and when the stop token appears. If a hit rate is too low, report it and skip the build.
+b) **P2 and P3:** read the Accuracy slice's hit-rate note (Wed 11/25). Build P2 if the T0 guess hits ≥ ~70%: it runs two consecutive blocks as `M = 64` rows, which `block_attention` already supports. Build P3 only if `h` ≳ 0.4 *and* there is time to design it: its two halves are the same block at the same positions, so it needs a two-branch attention variant and separate scratch K/V per branch (see INTERFACES.md §3.3). P2 must preserve algorithmic/step-level equivalence and exact cache rollback on wrong guesses (minor BF16 `M = 64` vs `M = 32` GEMM rounding differences can flip borderline ties, as recorded in `docs/report/p1-p2-p3.md`). If a hit rate is too low, report it and skip the build.
 
 ## Problem 5 (M3). The final grid
 

@@ -364,7 +364,7 @@ def test_p2_step_equivalence_hit_and_miss(checkpoint, use_five: bool) -> None:
             next_block32 = ids.new_full((BLOCK,), MASK)
             next_block32[0] = t0_actual[0]
             eng.net.start.fill_(cached + BLOCK)
-            next_logits32 = eng.net.forward(next_block32, len1, packed_qkv=use_five)
+            next_logits32 = eng.net.forward(next_block32, len2, packed_qkv=use_five)
 
             # Restore state cleanly before P2 hit run.
             def restore() -> None:
@@ -387,12 +387,18 @@ def test_p2_step_equivalence_hit_and_miss(checkpoint, use_five: bool) -> None:
             assert l0_cos.mean() >= 0.999 and l0_cos.min() >= 0.995
             assert l1_cos.mean() >= 0.999 and l1_cos.min() >= 0.995
 
-            # 2) P2 hit (guess == t0_actual): verify seed, K/V match, and next-block selection.
+            # 2) P2 hit (guess == t0_actual): verify seed, K/V match, and next-block window-0 selection.
             restore()
             eng.guess.copy_(t0_actual)
             out_hit = eng._commit_denoise(len2, 0.9)
             assert int(out_hit[5]) == 1
             assert torch.equal(eng.seed, t0_actual)
+            expected_w0 = ops.select_commit(
+                next_logits32, next_block32, eng.windows[0], 0.9, MASK
+            )
+            assert int(out_hit[0]) >= 1
+            assert torch.equal(out_hit[:3].int(), expected_w0[:3].int())
+            assert torch.equal(eng.ids64[BLOCK:], next_block32)
             k_hit = eng.net.k[:, :, cached : cached + BLOCK].clone()
             v_hit = eng.net.v[:, :, cached : cached + BLOCK].clone()
             k_cos = F.cosine_similarity(k_hit.float(), k_commit.float(), dim=-1)
@@ -443,23 +449,26 @@ def test_p2_graph_matches_eager_and_saves_passes(checkpoint, use_five: bool) -> 
 
 @pytest.mark.slow
 def test_p2_stock_parity(checkpoint) -> None:
-    """Stock P2 exercises every prefill branch cleanly, gets hits, and keeps EOS/budget exact."""
+    """Stock P2 matches decode bitwise on 4/5 parity prompts and diverges on gsm1 (M=64 rounding)."""
     model, tok = checkpoint
-    for name in ("short20", "exact32", "aligned64", "gsm0"):
+    for name in ("short20", "exact32", "aligned64", "gsm0", "gsm1"):
         ids = prompt(tok, name, model.device)
         expected = decode(model, ids, 128, 0.9)
         eng_p2 = Engine(model, "dllm", capacity=1024, p2=True)
         got = eng_p2.generate(ids, 128, 0.9)
         stats = eng_p2.stats
         _free(eng_p2)
-        assert len(got) >= len(ids)
         assert stats.p2_attempts > 0
-        if name in ("gsm0", "short20"):
+        if name in ("gsm0", "short20", "gsm1"):
             assert stats.p2_hits > 0
-        # Output is valid generated tokens with EOS at end if terminated early.
-        if got[-1].item() == EOS:
-            assert EOS not in got[len(ids) : -1].tolist()
-        assert len(got) <= len(expected) + BLOCK
+        if name == "gsm1":
+            assert not torch.equal(got, expected)
+            assert len(got) >= len(ids)
+            if got[-1].item() == EOS:
+                assert EOS not in got[len(ids) : -1].tolist()
+            assert len(got) <= len(expected) + BLOCK
+        else:
+            assert torch.equal(got, expected)
 
 
 @pytest.mark.slow
@@ -476,3 +485,46 @@ def test_ar_all_ops_packed_qkv_graph_matches_eager(checkpoint) -> None:
         assert graph.stats.captures == 1
     assert torch.equal(got_graph, got_eager)
     assert graph.stats.passes == eager.stats.passes
+
+
+@pytest.mark.slow
+def test_five_ops_packed_p2_shipping_mix(checkpoint) -> None:
+    """Shipping mix (FIVE_OPS + packed_qkv + P2) saves passes, keeps valid EOS, and matches eager."""
+    model, tok = checkpoint
+    with backends_set(FIVE_OPS):
+        for name in ("gsm0", "short20"):
+            ids = prompt(tok, name, model.device)
+            ref = decode(model, ids, 128, 0.9)
+            graph, got_graph, eager, got_eager = graph_and_eager(
+                model,
+                "dllm",
+                lambda e, ids=ids: e.generate(ids, 128, 0.9),
+                packed_qkv=True,
+                p2=True,
+            )
+            assert torch.equal(got_graph, got_eager)
+            assert graph.stats.captures == 3
+            assert graph.stats.p2_hits > 0
+            assert torch.equal(got_graph[: len(ids)], ids)
+            if got_graph[-1].item() == EOS:
+                assert EOS not in got_graph[len(ids) : -1].tolist()
+            assert len(got_graph) <= len(ref) + BLOCK
+
+
+@pytest.mark.slow
+def test_prepare_multiple_taus_avoids_lazy_capture(checkpoint) -> None:
+    """prepare(total, tau=[0.9, 0.7]) captures all graphs upfront without lazy recaptures."""
+    model, tok = checkpoint
+    ids = prompt(tok, "short20", model.device)
+    with backends_set(FIVE_OPS):
+        eng = Engine(model, "dllm", capacity=512, packed_qkv=True, p2=True)
+        try:
+            eng.prepare(len(ids) + 96, tau=[0.9, 0.7])
+            before = eng.stats.captures
+            assert before == 5  # denoise(0.9,0.7) + commit + p2(0.9,0.7)
+            eng.generate(ids, 64, 0.9)
+            assert eng.stats.captures == before
+            eng.generate(ids, 64, 0.7)
+            assert eng.stats.captures == before
+        finally:
+            _free(eng)

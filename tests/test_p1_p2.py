@@ -142,15 +142,32 @@ def _two_block_forward(
     w0_all_fast: bool,
     eos_in_next_w0: bool = False,
     calls: list | None = None,
+    state: dict | None = None,
 ):
     """Rule-driven block-causal fake SinglePass for testing P2 hit/miss/EOS/shapes."""
 
     def forward(ids, length, last_only=False, packed=True, **kwargs):
         m = len(ids)
+        start_val = int(state["net"].start) if state and "net" in state else None
+        if start_val is not None:
+            eff_len = len(ids) if length is None else length
+            assert eff_len >= start_val + m, f"length {eff_len} < start {start_val} + m {m}"
         if calls is not None:
-            calls.append((m, ids.tolist()))
+            calls.append(
+                {
+                    "m": m,
+                    "start": start_val,
+                    "length": length,
+                    "packed": packed,
+                    "stock_attention": bool(kwargs.get("stock_attention", False)),
+                    "skip_head": bool(kwargs.get("skip_head", False)),
+                    "ids": ids.tolist(),
+                }
+            )
+        if kwargs.get("skip_head"):
+            return torch.empty((0,), dtype=torch.float32)
         out = make_logits(m)
-        if m == 64:
+        if m == 64 and packed:
             # Causal boundary check: block b logits MUST ignore ids[32:]
             out[:32] = _forward32(ids[:32], is_p2_b0=True)
             out[32:] = _forward32(ids[32:], is_p2_b0=False)
@@ -200,23 +217,29 @@ def _two_block_forward(
 @pytest.mark.parametrize("w0_all_fast", [False, True])
 def test_p2_hit_partial_and_full_window0(w0_all_fast: bool) -> None:
     calls: list = []
+    state: dict = {}
     fwd = _two_block_forward(
-        t0_guess=888, t0_actual=888, w0_all_fast=w0_all_fast, calls=calls
+        t0_guess=888, t0_actual=888, w0_all_fast=w0_all_fast, calls=calls, state=state
     )
     ids = torch.arange(10, 30, dtype=torch.long)  # 20 tokens -> block 0 denoises windows 2,3
     plain = make_engine(fwd, p2=False)
     p2_eng = make_engine(fwd, p2=True)
 
     calls.clear()
+    state["net"] = plain.net
     out_plain = plain.generate(ids, max_new_tokens=64, tau=0.9)
+    assert all(c["start"] == 0 for c in calls if c["m"] == 32 and c["ids"][:4] == [10, 11, 12, 13])
+
     calls.clear()
+    state["net"] = p2_eng.net
     out_p2 = p2_eng.generate(ids, max_new_tokens=64, tau=0.9)
 
     assert torch.equal(out_p2, out_plain)
     assert p2_eng.stats.p2_attempts == 1
     assert p2_eng.stats.p2_hits == 1
     assert p2_eng.stats.passes == plain.stats.passes - 1
-    assert sum(1 for m, _ in calls if m == 64) == 1
+    p2_calls = [c for c in calls if c["m"] == 64 and c["packed"]]
+    assert len(p2_calls) == 1 and p2_calls[0]["start"] == 0 and p2_calls[0]["length"] >= 64
     if w0_all_fast:
         # Block 1 skipped window 0 completely: windows 1,2,3 (3 denoise) + commit = 4 passes after P2
         assert p2_eng.stats.denoise == plain.stats.denoise - 1
@@ -253,7 +276,7 @@ def test_p2_commit_stop_on_eos_seed(t0_guess: int) -> None:
     assert out_p2[-1].item() == EOS
     assert len(out_p2) == 33
     assert p2_eng.stats.p2_attempts == 1
-    assert p2_eng.stats.p2_hits == 0
+    assert p2_eng.stats.p2_hits == int(t0_guess == EOS)
     assert p2_eng.stats.passes == plain.stats.passes
 
 
@@ -311,6 +334,111 @@ def test_p2_tight_capacity_falls_back_cleanly() -> None:
     assert out_p2[-1].item() == EOS
     assert p2_eng.stats.p2_attempts == 0
     assert p2_eng.stats.passes == plain.stats.passes
+
+
+def test_p2_midrun_capacity_fallback_and_skip_head() -> None:
+    """When cached + 2*BLOCK exceeds capacity mid-run, P2 falls back cleanly; prefill skips head when unaligned."""
+    calls: list = []
+    state: dict = {}
+    fwd = _two_block_forward(
+        t0_guess=888, t0_actual=888, w0_all_fast=True, calls=calls, state=state
+    )
+    # Prompt len 40 -> prefill [0..32) (unaligned -> skip_head=True), block 0 at [32..64).
+    # capacity=96 fits block 0 and P2? 32 + 64 == 96 -> P2 fits! capacity=80 < 96 -> falls back cleanly
+    # if block 1 only needs 32? Wait: 64 + 32 = 96 fits at capacity=96! Wait: at capacity=96, block 0
+    # runs at cached=32 -> 32 + 64 == 96 -> DOES run P2; at capacity=95 or 96 with prompt len 70:
+    # prompt len 70 -> cached=64, 64 + 64 = 128 > capacity=96 -> P2 skipped at block 0, block 0 commits to 96!
+    ids40 = torch.arange(10, 50, dtype=torch.long)
+    p2_fit = make_engine(fwd, capacity=96, p2=True)
+    state["net"] = p2_fit.net
+    out_fit = p2_fit.generate(ids40, max_new_tokens=64, tau=0.9)
+    assert any(c["m"] == 32 and c["skip_head"] and c["stock_attention"] for c in calls)
+    assert p2_fit.stats.p2_attempts == 1 and p2_fit.stats.p2_hits == 1
+
+    # Tight mid-run capacity=96 with prompt len 70 (cached=64): 64+64=128 > 96, so P2 skips cleanly.
+    # Use _two_block_forward where seed at commit is EOS or 1 block ends at 96:
+    calls.clear()
+    plain96 = make_engine(fwd, capacity=128, p2=False)
+    p2_fallback = make_engine(fwd, capacity=96, p2=True)
+    ids60 = torch.arange(10, 70, dtype=torch.long)  # cached=32 -> Wait: 32 < 64, 64..96 is block 1!
+    # With max_new_tokens=64 and capacity=96: block 0 starts cached=32 (uses [32..64)), P2 needs [32..96) <= 96!
+    # To force mid-run P2 fallback at block 0 while finishing in 2 blocks, set eos_in_next_w0 on 70-token prompt at capacity=96?
+    # Wait: prompt 70 -> block 0 cached=64 -> [64..96) fits 96; P2 needs 128 > 96 -> falls back cleanly!
+    # Stop on block 0 commit seed EOS using _two_block_forward(t0_actual=EOS):
+    fwd_stop = _two_block_forward(t0_guess=888, t0_actual=EOS, w0_all_fast=True, calls=calls, state=state)
+    plain_stop = make_engine(fwd_stop, capacity=96, p2=False)
+    p2_stop = make_engine(fwd_stop, capacity=96, p2=True)
+    ids70 = torch.arange(10, 80, dtype=torch.long)
+    state["net"] = plain_stop.net
+    expected_stop = plain_stop.generate(ids70, max_new_tokens=64, tau=0.9)
+    calls.clear()
+    state["net"] = p2_stop.net
+    got_stop = p2_stop.generate(ids70, max_new_tokens=64, tau=0.9)
+    assert torch.equal(got_stop, expected_stop)
+    assert p2_stop.stats.p2_attempts == 0
+    assert out_fit[:40].tolist() == ids40.tolist()
+
+
+def test_engine_input_and_upfront_capacity_checks() -> None:
+    """E1 & E2: validate shapes, max_new_tokens=0 in AR, and impossible capacities before _prefill."""
+    called = 0
+
+    def counting_fwd(ids, length, last_only=False, packed=True, **kwargs):
+        nonlocal called
+        called += 1
+        return make_logits(len(ids))
+
+    # AR validation & max_new_tokens == 0
+    ar = make_engine(counting_fwd, mode="ar", capacity=16)
+    ids = torch.arange(5, 13, dtype=torch.long)
+    with pytest.raises(ValueError, match="1-D"):
+        ar.ar_generate(ids[None], max_new_tokens=4)
+    with pytest.raises(ValueError, match="1-D"):
+        ar.ar_generate(torch.empty(0, dtype=torch.long), max_new_tokens=4)
+    out0 = ar.ar_generate(ids, max_new_tokens=0)
+    assert torch.equal(out0, ids) and out0 is not ids
+    assert ar.stats.prompt_tokens == len(ids) and ar.stats.gen_tokens == 0 and called == 0
+
+    # AR capacity overflow checks before _prefill
+    with pytest.raises(ValueError, match="capacity"):
+        ar.ar_generate(torch.arange(17, dtype=torch.long), max_new_tokens=4)
+    with pytest.raises(ValueError, match="capacity"):
+        ar.ar_generate(torch.arange(16, dtype=torch.long), max_new_tokens=4)
+    assert called == 0
+
+    # dLLM upfront capacity check before _prefill
+    dllm = make_engine(counting_fwd, mode="dllm", capacity=32)
+    with pytest.raises(ValueError, match="capacity"):
+        dllm.generate(torch.arange(40, dtype=torch.long), max_new_tokens=32)
+    with pytest.raises(ValueError, match="capacity"):
+        make_engine(counting_fwd, mode="dllm", capacity=64).generate(
+            torch.arange(65, dtype=torch.long), max_new_tokens=0
+        )
+    assert called == 0
+
+
+def test_prepare_accepts_iterable_tau_and_binds_closures() -> None:
+    """E5: prepare() pre-captures every requested tau without closure aliasing."""
+    eng = make_engine(lambda *a, **k: make_logits(1), mode="dllm", capacity=64, p2=True)
+    eng.graphs = True
+    recorded: list[tuple] = []
+
+    def fake_graph(key, body):
+        recorded.append((key, body))
+        return None, None
+
+    eng._graph = fake_graph
+    eng.prepare(total=64, tau=[0.9, 0.7])
+    denoise_calls = [(k, body) for k, body in recorded if k[0] == "denoise"]
+    p2_calls = [(k, body) for k, body in recorded if k[0] == "p2"]
+    assert {k[2] for k, _ in denoise_calls} == {0.9, 0.7}
+    assert {k[2] for k, _ in p2_calls} == {0.9, 0.7}
+    # Check each captured body closure binds its own distinct tau.
+    seen_taus = []
+    eng._denoise = lambda length, tau: seen_taus.append(tau) or torch.zeros(4, dtype=torch.int32)
+    for _, body in denoise_calls:
+        body()
+    assert set(seen_taus) == {0.9, 0.7}
 
 
 def test_plot_p1_p2_p3_renders_png(tmp_path) -> None:
