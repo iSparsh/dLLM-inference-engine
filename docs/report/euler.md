@@ -1,6 +1,6 @@
 # Euler RTX 4000 Ada results
 
-Results from the [Euler job kit](../../scripts/euler/README.md). Every job except the throughput grid (`bench_grid.sh`) has run. The test suite and GSM8K subset used commit `11617c9`. The engine and kernel benchmarks used `2005de1`, which changes no engine code.
+Results from the [Euler job kit](../../scripts/euler/README.md). Every job has run. The test suite and GSM8K subset used commit `11617c9`. The engine, kernel and grid benchmarks used `2005de1`, which changes no engine code.
 
 ## Correctness suite (`run_tests.sh`, job 145859)
 
@@ -134,4 +134,29 @@ Compared with the RTX 4060 [attention sweep](waterfall.md):
 
 ```bash
 uv run --locked python scripts/euler/summarize_euler.py kernels results/euler/bench_kernels/146152
+```
+
+## Throughput grid (`bench_grid.sh`, job 146333)
+
+This job ran on the RTX 4000 Ada Generation (2355–2370/8551 MHz) with the defaults: 10 prompts per suite, one run per setting, a 512-token budget and capacity 1024. Results are in [`results/euler/bench_grid/146333/`](../../results/euler/bench_grid/146333/).
+
+| Setting | GSM8K tok/pass | GSM8K ms/pass | GSM8K tok/s | GSM8K P2 hits | Prose tok/pass | Prose ms/pass | Prose tok/s | Prose P2 hits |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| dLLM reference, τ = 1.0 | 0.993 | 14.83 | 66.95 | — | 0.997 | 14.91 | 66.87 | — |
+| dLLM reference, τ = 0.9 | 2.078 | 14.93 | 139.24 | — | 1.186 | 14.87 | 79.75 | — |
+| dLLM reference, τ = 0.7 | 2.832 | 14.88 | 190.33 | — | 1.349 | 14.82 | 91.05 | — |
+| dLLM our engine, τ = 1.0 | 1.022 | 11.13 | 91.85 | 93.1% | 1.015 | 11.14 | 91.14 | 71.2% |
+| dLLM our engine, τ = 0.9 | 2.084 | 11.15 | 186.89 | 90.0% | 1.211 | 11.15 | 108.61 | 73.8% |
+| dLLM our engine, τ = 0.7 | 3.017 | 11.18 | 269.70 | 94.2% | 1.391 | 11.15 | 124.78 | 69.2% |
+| AR reference | 1.000 | 13.63 | 73.35 | — | 1.000 | 13.45 | 74.34 | — |
+| AR our engine | 1.000 | 9.95 | 100.46 | — | 1.000 | 9.95 | 100.54 | — |
+
+Compared with the RTX 4060 [grid](g4-grid.md):
+- Our AR engine is 1.35–1.37× faster than the AR reference (1.21× on the 4060).
+- At τ = 0.9 our dLLM engine is 1.86× faster than our AR engine on GSM8K (1.94× on the 4060) and 8.0% faster on prose (6.3% on the 4060).
+- At τ = 1.0 our AR engine beats our dLLM engine on both suites, as on the 4060.
+- Our dLLM engine is 1.34–1.36× faster than the dLLM reference at τ = 0.9.
+
+```bash
+uv run --locked python scripts/euler/summarize_euler.py grid results/euler/bench_grid/146333
 ```

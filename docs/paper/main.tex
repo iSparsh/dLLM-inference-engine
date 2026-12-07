@@ -743,8 +743,6 @@ Fig.~\ref{fig:strategies} summarizes our evaluation of early EOS termination, sp
 \subsection{Reproduction on the Euler Cluster (RTX~4000 Ada)}
 \label{sec:res-euler}
 
-\todobox{Every cluster job except the throughput grid has finished (the automated test suite, the seeded GSM8K subset, the engine ablation with its step-cost sweep, and the kernel microbenchmarks, all below). Replace the \texttt{TBD} cells in Table~\ref{tab:euler-grid} when the grid results arrive.}
-
 Following TA guidance to provide reproducible cluster results alongside laptop measurements, we built a self-contained suite of six Slurm batch jobs tailored to Euler's 45-minute \texttt{instruction} partition limit (each job budgeted to 30~minutes, loading CUDA 13.0.0 with system GCC 14.3.1, isolating per-job CUDA extension compilation in node-local scratch, and loading checkpoints offline):
 \begin{itemize}
   \item \textbf{Environment setup:} installs the locked Python 3.12 environment, caches both model checkpoints, unpacks reference test tensors, compiles all five CUDA kernels, and runs an offline smoke test (8~min 14~s measured on a cold node).
@@ -752,7 +750,7 @@ Following TA guidance to provide reproducible cluster results alongside laptop m
   \item \textbf{Kernel microbenchmarks:} runs CUDA-Graph operator comparisons against PyTorch and the full $L=128..4{,}096$ block-causal attention sweep (4~min 12~s measured).
   \item \textbf{Engine ablation and step cost:} reproduces the cumulative optimization progression on 10 GSM8K prompts and the $M=1..256$ step-cost sweep (19~min 14~s measured).
   \item \textbf{Seeded GSM8K subset:} evaluates a deterministic 50-problem subset of GSM8K-100 across both models and both engines with paired McNemar agreement (12~min 22~s measured).
-  \item \textbf{Throughput grid:} reproduces the GSM8K and open-ended prose throughput grid across thresholds ($\sim 15\text{--}19$~min).
+  \item \textbf{Throughput grid:} reproduces the GSM8K and open-ended prose throughput grid across thresholds (16~min 50~s measured).
 \end{itemize}
 
 \textbf{Correctness on a second GPU.} The full test suite passed on an \textbf{RTX~4000 Ada Generation} (Slurm job 145859, commit \texttt{11617c9}): all 322 tests passed in 4~min 7~s, with all 27 real-model activation cases extracted and none skipped. Every custom kernel therefore matches its PyTorch oracle within the contract tolerances on a second Ada GPU with a different SM count, clock range, and memory system than the laptop.
@@ -807,9 +805,11 @@ Static KV + Graphs (PyTorch ops) & 920 & 13.46 & 154.4 & 1.13$\times$ \\
 
 \textbf{Kernel microbenchmarks.} A separate job timed each kernel under CUDA Graph replay on an RTX~4000 Ada Generation (job 146152, commit \texttt{2005de1}). Against the PyTorch operators, parallel selection is $6.26\times$ faster at $M=32$ (15.4 vs.\ 96.2~$\mu$s), RoPE with KV-cache write $2.66\text{--}3.11\times$, and residual add with RMSNorm $1.44\text{--}1.89\times$. The SiLU-gated multiply ties PyTorch at $M \le 32$ and leads by $1.22\times$ at $M=64$; most of these small kernels measure 9.2~$\mu$s, nine steps of the 1.024~$\mu$s timer, so their ratios are limited by timer resolution. The attention sweep repeats Section~\ref{sec:res-attn}. At $M=1$ our kernel beats the Hugging Face path by $2.0\times$ at $L=128$ and $9.4\times$ at $L=4{,}096$ (0.0260 vs.\ 0.2447~ms/layer). At $M=32$ it wins at every length, from $1.11\times$ at $L=128$ to $1.91\times$ at $L=4{,}096$ (0.1505 vs.\ 0.2877~ms/layer; $1.58\times$ on the laptop). At $M=64$ the crossover moves: our kernel stays ahead through $L=2{,}048$ (0.1505 vs.\ 0.1608~ms/layer) and ties at $L=4{,}096$ (0.3041 vs.\ 0.3011~ms/layer), where the laptop crosses over at $L \ge 512$. The crossover length is therefore a property of the GPU, not of the kernel alone.
 
+\textbf{Throughput grid.} Table~\ref{tab:euler-grid} repeats the throughput grid of Section~\ref{sec:res-grid} on an RTX~4000 Ada Generation (job 146333, commit \texttt{2005de1}; 10 prompts per suite, one run per setting, 2,355--2,370/8,551~MHz). All three laptop findings hold. First, our AR engine is a strong baseline: it reaches 100.5~tok/s on both suites, $1.35\text{--}1.37\times$ the Hugging Face reference (73.4 and 74.3~tok/s). Second, the diffusion advantage depends on the domain. At $\tau=0.9$ our dLLM engine reaches 186.9~tok/s on GSM8K at 2.08~tok/pass, $1.86\times$ our AR engine (laptop: $1.94\times$), but only 108.6~tok/s on prose at 1.21~tok/pass, 8.0\% above AR (laptop: 6.3\%). At $\tau=0.7$ the leads grow to $2.68\times$ on GSM8K (269.7~tok/s) and 24\% on prose (124.8~tok/s). Third, with parallelism off at $\tau=1.0$ our AR engine beats our dLLM engine on both suites (100.5 vs.\ 91.8 and 91.1~tok/s). Our dLLM engine is $1.34\text{--}1.36\times$ faster than the Hugging Face reference at $\tau=0.9$ (139.2~tok/s on GSM8K, 79.7~tok/s on prose). Fusion verified 90.0\% of its seeds on GSM8K and 73.8\% on prose at $\tau=0.9$.
+
 \begin{table}[!t]
 \centering
-\caption{[Stub] Euler RTX~4000 Ada Throughput Grid (GSM8K and open-ended prose prompts).}
+\caption{Euler RTX~4000 Ada Generation throughput grid (10 GSM8K and 10 open-ended prose prompts, one run per setting, job 146333).}
 \label{tab:euler-grid}
 \scriptsize
 \setlength{\tabcolsep}{3.5pt}
@@ -818,12 +818,12 @@ Static KV + Graphs (PyTorch ops) & 920 & 13.46 & 154.4 & 1.13$\times$ \\
 \textbf{Model / Engine} & $\tau$ & \textbf{GSM8K} & \textbf{GSM8K} & \textbf{Prose} & \textbf{Prose} \\
  & & \textbf{tok/s} & \textbf{tok/pass} & \textbf{tok/s} & \textbf{tok/pass} \\
 \midrule
-dLLM HF Ref & 0.9 & TBD & TBD & TBD & TBD \\
-dLLM Ours (Full) & 1.0 & TBD & TBD & TBD & TBD \\
-dLLM Ours (Full) & 0.9 & TBD & TBD & TBD & TBD \\
-dLLM Ours (Full) & 0.7 & TBD & TBD & TBD & TBD \\
-AR HF Ref & --- & TBD & 1.00 & TBD & 1.00 \\
-AR Ours (5 Kernels) & --- & TBD & 1.00 & TBD & 1.00 \\
+dLLM HF Ref & 0.9 & 139.2 & 2.08 & 79.7 & 1.19 \\
+dLLM Ours (Full) & 1.0 & 91.8 & 1.02 & 91.1 & 1.02 \\
+dLLM Ours (Full) & 0.9 & 186.9 & 2.08 & 108.6 & 1.21 \\
+dLLM Ours (Full) & 0.7 & 269.7 & 3.02 & 124.8 & 1.39 \\
+AR HF Ref & --- & 73.4 & 1.00 & 74.3 & 1.00 \\
+AR Ours (5 Kernels) & --- & 100.5 & 1.00 & 100.5 & 1.00 \\
 \bottomrule
 \end{tabular}
 \end{table}
@@ -901,7 +901,7 @@ Sparsh served as project lead and built the inference engine, system integration
 
 Several promising directions remain open for future investigation:
 \begin{itemize}
-  \item \textbf{Broader Benchmarks and Hardware:} Completing the remaining Euler RTX~4000 Ada throughput-grid run (Section~\ref{sec:res-euler}), scaling GSM8K from 100 to all 1,319 test problems for headline configurations, adding code-synthesis benchmarks (HumanEval~\cite{chen2021humaneval} and MBPP~\cite{austin2021mbpp}) where syntactic predictability may benefit parallel unmasking, evaluating long-prompt workloads ($L \ge 2{,}048$) where custom attention saves several milliseconds per pass, and measuring high-bandwidth desktop or datacenter GPUs where software overhead occupies a larger share of pass latency.
+  \item \textbf{Broader Benchmarks and Hardware:} Scaling GSM8K from 100 to all 1,319 test problems for headline configurations, adding code-synthesis benchmarks (HumanEval~\cite{chen2021humaneval} and MBPP~\cite{austin2021mbpp}) where syntactic predictability may benefit parallel unmasking, evaluating long-prompt workloads ($L \ge 2{,}048$) where custom attention saves several milliseconds per pass, and measuring high-bandwidth desktop or datacenter GPUs where software overhead occupies a larger share of pass latency.
   \item \textbf{Tensor-Core Block Attention and Prefill Scratch Bounds:} Nsight Compute shows that our split-K attention kernel is compute- and latency-bound (56--63\% SM, 7\% DRAM) and crosses above the HF path for $M=64$ at $L \ge 512$. Mapping the $6R = 48$ query vectors per KV head onto BF16 tensor-core instructions and capping split-K partial buffer growth on long prefills would accelerate both 64-row passes and long-context prompts.
   \item \textbf{Two-Branch Attention for Speculative Pipelining:} If future block-diffusion models achieve higher multi-token commit predictability, a two-branch attention kernel sharing prefix K/V loads across both branches could revisit speculative two-step denoising at lower $c(L)$.
   \item \textbf{8-Bit Weight Quantization:} With cuBLAS matrix multiplications already consuming 93.3\% of pass time, halving weight traffic via FP8 (native on Ada) or W8A16 dequant-in-GEMM kernels is the largest remaining per-pass lever ($\sim 6\text{--}7$~ms theoretical floor), though confidence-threshold calibration under quantization must be re-measured.
